@@ -1,0 +1,71 @@
+package com.acme.shop.payment.repo
+
+import com.acme.shop.payment.Payment
+import io.micronaut.data.annotation.Query
+import io.micronaut.data.jdbc.annotation.JdbcRepository
+import io.micronaut.data.model.query.builder.sql.Dialect
+import io.micronaut.data.repository.CrudRepository
+
+import java.time.Instant
+
+/**
+ * 支付单仓储。所有状态推进走条件 UPDATE：受影响行数 1 = 本次赢得竞争，0 = 已被别人处理。
+ * 这是无锁幂等的关键 —— 回调线程、查单任务、关单任务并发时无需任何分布式锁。
+ */
+@JdbcRepository(dialect = Dialect.H2)
+interface PaymentRepository extends CrudRepository<Payment, Long> {
+
+    Optional<Payment> findByTenantIdAndPayNo(String tenantId, String payNo)
+
+    Optional<Payment> findByTenantIdAndIdempotencyKey(String tenantId, String idempotencyKey)
+
+    Optional<Payment> findByChannelTradeNo(String channelTradeNo)
+
+    List<Payment> findByTenantIdAndOrderIdOrderByIdDesc(String tenantId, Long orderId)
+
+    /** 订单当前是否有可支付的单。业务规则：只允许一条 PENDING。 */
+    @Query('''SELECT COUNT(*) FROM shop_payment
+              WHERE tenant_id = :tenantId AND order_id = :orderId AND status = 'PENDING' ''')
+    long countPendingByOrder(String tenantId, Long orderId)
+
+    /**
+     * 回填渠道交易号。带 status='PENDING' 条件：若回调已抢先推进到 PAID，
+     * 本更新不生效，避免用后到的预下单结果覆盖已入账的渠道交易号。
+     */
+    @Query('UPDATE shop_payment SET channel_trade_no = :channelTradeNo, updated_at = :now WHERE id = :id AND tenant_id = :tenantId AND status = \'PENDING\' AND (channel_trade_no IS NULL OR channel_trade_no = \'\')')
+    int bindChannelTradeNo(String tenantId, Long id, String channelTradeNo, Instant now)
+
+    /** PENDING → PAID。
+    /**
+     * 带 from 条件 + 回填渠道交易号与付款时间。
+     * 并发回调只有一个能拿到 1，另一个走「重复回调」分支。
+     */
+    @Query('''UPDATE shop_payment
+              SET status = 'PAID', channel_trade_no = :channelTradeNo, paid_at = :paidAt,
+                  updated_at = :now, version = version + 1
+              WHERE id = :id AND tenant_id = :tenantId AND status = 'PENDING' ''')
+    int markPaid(String tenantId, Long id, String channelTradeNo, Instant paidAt, Instant now)
+
+    /** PENDING → 终态（FAILED / CLOSED），一次 SQL 原子判断，供关单与失败回调共用。 */
+    @Query('''UPDATE shop_payment
+              SET status = :to, failure_code = :code, failure_message = :message,
+                  updated_at = :now, version = version + 1
+              WHERE id = :id AND tenant_id = :tenantId AND status = 'PENDING' ''')
+    int markTerminal(String tenantId, Long id, Payment.Status to, String code, String message, Instant now)
+
+    /** 关单任务扫描：过期的 PENDING 支付单。 */
+    @Query('''SELECT * FROM shop_payment
+              WHERE status = 'PENDING' AND expires_at < :now
+              ORDER BY id LIMIT :limit''')
+    List<Payment> findExpiredPending(Instant now, int limit)
+
+    /** 查单兜底任务扫描：临近超时但仍未终态、且渠道侧结果未知的单。 */
+    @Query('''SELECT * FROM shop_payment
+              WHERE status = 'PENDING' AND updated_at < :staleBefore
+              ORDER BY id LIMIT :limit''')
+    List<Payment> findStalePending(Instant staleBefore, int limit)
+
+    /** 运维：按状态统计（低基数，可进指标）。 */
+    @Query('SELECT status, COUNT(*) FROM shop_payment WHERE tenant_id = :tenantId GROUP BY status')
+    List<Object[]> countByStatusForTenant(String tenantId)
+}

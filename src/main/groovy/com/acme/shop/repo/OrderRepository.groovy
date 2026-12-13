@@ -1,0 +1,77 @@
+package com.acme.shop.repo
+
+import com.acme.shop.domain.Order
+import io.micronaut.data.annotation.Query
+import io.micronaut.data.jdbc.annotation.JdbcRepository
+import io.micronaut.data.model.query.builder.sql.Dialect
+import io.micronaut.data.repository.CrudRepository
+
+import java.time.Instant
+
+/**
+ * 订单仓储。
+ *
+ * <p><b>状态迁移一律走 {@link #transition}</b>：带 from 状态的条件 UPDATE，
+ * 受影响行数 1 = 本次调用方赢得竞争，0 = 已被别的流程（正常完成或对账）处理过。
+ * 这是无锁幂等的关键 —— 多实例、定时任务与请求线程并发时不需要任何分布式锁。
+ *
+ * <p>方言：工程默认 H2（PostgreSQL 模式）。H2 中不识别 BOOLEAN 文本列，
+ * 因此状态列以 VARCHAR 存储，枚举在 Java 侧转换，双库行为一致。
+ */
+@JdbcRepository(dialect = Dialect.H2)
+interface OrderRepository extends CrudRepository<Order, Long> {
+
+    Optional<Order> findByTenantIdAndOrderNo(String tenantId, String orderNo)
+
+    Optional<Order> findByTenantIdAndIdempotencyKey(String tenantId, String idempotencyKey)
+
+    List<Order> findByTenantIdAndCustomerIdOrderByCreatedAtDesc(String tenantId, String customerId)
+
+    /** 幂等兜底：同 tenant + 同 key 只插一次，靠唯一索引 uk_order_tenant_idem 挡住。 */
+    boolean existsByTenantIdAndIdempotencyKey(String tenantId, String idempotencyKey)
+
+    /**
+     * 条件状态迁移。{@code from} 为 null 表示不校验原状态（仅限内部修复工具使用）。
+     * @return 受影响行数
+     */
+    @Query('''UPDATE shop_order
+              SET status = :to, version = version + 1, cancel_reason = :cancelReason
+              WHERE id = :id AND tenant_id = :tenantId AND status = :from''')
+    int transition(String tenantId, Long id, Order.Status from, Order.Status to, String cancelReason)
+
+    /**
+     * 多源状态迁移：仅当当前状态在 froms 中才迁移（一次 SQL、原子判断）。
+     * 用 IN 而不是两条独立 UPDATE，避免第一个 UPDATE 成功第二个失败时状态不确定。
+     */
+    @Query('''UPDATE shop_order SET status = :to, version = version + 1, cancel_reason = :cancelReason
+              WHERE id = :id AND tenant_id = :tenantId AND status IN (:froms)''')
+    int transitionAny(String tenantId, Long id, Collection<Order.Status> froms, Order.Status to, String cancelReason)
+
+    /** 无 tenant 上下文的系统级迁移（对账任务已在订单自己的租户上下文内运行时也可用带 tenant 版本）。 */
+    @Query('''UPDATE shop_order SET status = :to, version = version + 1
+              WHERE id = :id AND status = :from''')
+    int transitionSystem(Long id, Order.Status from, Order.Status to)
+
+    /** 乐观锁版本迁移，供领域对象自身校验路径使用。 */
+    @Query('''UPDATE shop_order SET status = :status, version = version + 1
+              WHERE tenant_id = :tenantId AND id = :id AND version = :expectedVersion''')
+    int updateStatusIfVersionMatches(String tenantId, Long id, Order.Status status, long expectedVersion)
+
+    /** 对账扫描：取超过宽限期仍未确认的订单。status 用文本比较，H2/PG 均可。 */
+    @Query('''SELECT * FROM shop_order
+              WHERE status = 'PENDING_STOCK' AND created_at < :deadline
+              ORDER BY created_at
+              LIMIT :limit''')
+    List<Order> findStalePendingOrders(Instant deadline, int limit)
+
+    /** 兼容 v3 的旧扫描：CREATED 超时订单（v3.1 起新单不再停留于 CREATED，保留给存量数据收敛）。 */
+    @Query('''SELECT * FROM shop_order
+              WHERE status = 'CREATED' AND expires_at < :now
+              ORDER BY created_at
+              LIMIT :limit''')
+    List<Order> findExpiredCreatedOrders(Instant now, int limit)
+
+    /** 运维：统计各状态数量（低基数，可进指标）。 */
+    @Query('SELECT status, COUNT(*) FROM shop_order WHERE tenant_id = :tenantId GROUP BY status')
+    List<Object[]> countByStatusForTenant(String tenantId)
+}

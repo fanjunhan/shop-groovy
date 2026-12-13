@@ -1,0 +1,228 @@
+-- v2 本地/H2 建表脚本（生产由 Flyway/Liquibase 管理，Aurora PostgreSQL 方言）
+CREATE TABLE IF NOT EXISTS product (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id VARCHAR(32) NOT NULL,
+  sku VARCHAR(64) NOT NULL,
+  name VARCHAR(200) NOT NULL,
+  price_cents BIGINT NOT NULL,
+  currency VARCHAR(8) DEFAULT 'CNY',
+  active BOOLEAN DEFAULT TRUE,
+  version INT DEFAULT 0,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uk_product_tenant_sku UNIQUE (tenant_id, sku)
+);
+CREATE INDEX IF NOT EXISTS idx_product_tenant ON product(tenant_id, active);
+
+CREATE TABLE IF NOT EXISTS inventory_item (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id VARCHAR(32) NOT NULL,
+  product_id BIGINT NOT NULL,
+  bucket INT NOT NULL,
+  available INT NOT NULL,
+  reserved INT DEFAULT 0,
+  version INT DEFAULT 0,
+  CONSTRAINT uk_inv_tenant_product_bucket UNIQUE (tenant_id, product_id, bucket)
+);
+CREATE INDEX IF NOT EXISTS idx_inv_tenant_product ON inventory_item(tenant_id, product_id);
+
+CREATE TABLE IF NOT EXISTS shop_order (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id VARCHAR(32) NOT NULL,
+  order_no VARCHAR(40) NOT NULL,
+  customer_id VARCHAR(64) NOT NULL,
+  idempotency_key VARCHAR(64) NOT NULL,
+  status VARCHAR(20) DEFAULT 'CREATED',
+  total_cents BIGINT NOT NULL,
+  currency VARCHAR(8) DEFAULT 'CNY',
+  expires_at TIMESTAMP NULL,
+  version INT DEFAULT 0,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uk_order_tenant_idem UNIQUE (tenant_id, idempotency_key),
+  CONSTRAINT uk_order_tenant_no UNIQUE (tenant_id, order_no)
+);
+CREATE INDEX IF NOT EXISTS idx_order_tenant_customer ON shop_order(tenant_id, customer_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_order_expiry ON shop_order(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS order_item (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id VARCHAR(32) NOT NULL,
+  order_id BIGINT NOT NULL,
+  product_id BIGINT NOT NULL,
+  sku VARCHAR(64),
+  name VARCHAR(200),
+  qty INT NOT NULL,
+  unit_price_cents BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_item_tenant_order ON order_item(tenant_id, order_id);
+
+CREATE TABLE IF NOT EXISTS cart_item (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id VARCHAR(32) NOT NULL,
+  customer_id VARCHAR(64) NOT NULL,
+  product_id BIGINT NOT NULL,
+  sku VARCHAR(64),
+  name VARCHAR(200),
+  qty INT NOT NULL,
+  unit_price_cents BIGINT NOT NULL,
+  added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uk_cart_tenant_customer_product UNIQUE (tenant_id, customer_id, product_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cart_tenant_customer ON cart_item(tenant_id, customer_id);
+
+-- PostgreSQL 追加（SaaS 池化租户强隔离）：
+-- ALTER TABLE product ENABLE ROW LEVEL SECURITY;
+-- CREATE POLICY tenant_isolation ON product USING (tenant_id = current_setting('app.tenant_id'));
+
+-- ============================================================
+-- v3.1 新增：修复项 1/2/3 所需的三张表
+-- 全部为新增表，不影响存量数据；上线顺序见 README「迁移与上线」。
+-- ============================================================
+
+-- 修复项 1：幂等抢占记录（关系库实现；DynamoDB 后端不需要此表）
+-- 抢占靠唯一索引 + ON CONFLICT DO NOTHING，等价 DynamoDB 条件写
+CREATE TABLE IF NOT EXISTS idempotency_record (
+  pk               VARCHAR(160) NOT NULL PRIMARY KEY,
+  status           VARCHAR(16)  NOT NULL DEFAULT 'IN_PROGRESS',  -- IN_PROGRESS|COMPLETED|FAILED
+  request_hash     VARCHAR(64),
+  owner_token      VARCHAR(64),
+  response_json    VARCHAR(4000),
+  response_status  INT,
+  lease_until      BIGINT       NOT NULL DEFAULT 0,
+  created_at       TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+  expires_at       BIGINT       NOT NULL
+);
+-- 租约过期扫描：兜底任务按 lease_until 找僵死记录
+CREATE INDEX IF NOT EXISTS idx_idem_lease ON idempotency_record(status, lease_until);
+
+-- 修复项 2：事务性发件箱
+CREATE TABLE IF NOT EXISTS outbox_event (
+  id               BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id        VARCHAR(32)  NOT NULL,
+  aggregate_type   VARCHAR(32)  NOT NULL,
+  aggregate_id     VARCHAR(64)  NOT NULL,
+  event_type       VARCHAR(64)  NOT NULL,
+  payload          VARCHAR(8000) NOT NULL,
+  status           VARCHAR(16)  NOT NULL DEFAULT 'PENDING',  -- PENDING|CLAIMED|SENT|DEAD
+  attempts         INT          NOT NULL DEFAULT 0,
+  next_attempt_at  TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+  claimed_by       VARCHAR(96),
+  claimed_at       TIMESTAMP,
+  last_error       VARCHAR(600),
+  created_at       TIMESTAMP    DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox_event(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_outbox_tenant_status ON outbox_event(tenant_id, status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_outbox_aggregate ON outbox_event(aggregate_type, aggregate_id);
+
+-- 修复项 3：库存预留租约（订单 PENDING_STOCK 期间占用，确认/取消/对账时终结）
+CREATE TABLE IF NOT EXISTS stock_reservation (
+  id               BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id        VARCHAR(32)  NOT NULL,
+  order_id         BIGINT       NOT NULL,
+  product_id       BIGINT       NOT NULL,
+  sku              VARCHAR(64),
+  qty              INT          NOT NULL,
+  bucket_index     INT          NOT NULL DEFAULT -1,   -- -1 表示尚未真正扣减，对账须跳过
+  status           VARCHAR(16)  NOT NULL DEFAULT 'RESERVED', -- RESERVED|COMMITTED|RELEASED
+  expires_at       TIMESTAMP    NOT NULL,
+  created_at       TIMESTAMP    DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_resv_order ON stock_reservation(order_id, status);
+CREATE INDEX IF NOT EXISTS idx_resv_expiry ON stock_reservation(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_resv_tenant ON stock_reservation(tenant_id, order_id);
+
+-- v3.1 订单状态扩展：新增 PENDING_STOCK / EXPIRED，并补充两列。
+-- 说明：H2 不支持 ADD COLUMN IF NOT EXISTS，故新库（schema-generate=create-drop）
+-- 直接由实体注解建列；以下语句仅用于<b>存量库升级</b>，重复执行会报列已存在，属预期。
+-- PostgreSQL 存量库请用：ALTER TABLE shop_order ADD COLUMN IF NOT EXISTS ...
+-- ALTER TABLE shop_order ADD COLUMN idem_owner   VARCHAR(64);
+-- ALTER TABLE shop_order ADD COLUMN cancel_reason VARCHAR(64);
+-- 注意：status 列原定义 VARCHAR(20)，已可容纳 PENDING_STOCK(13) / EXPIRED，无需改列定义。
+
+-- PostgreSQL 追加（SaaS 池化租户强隔离，v3.1 新表同样需要）：
+-- ALTER TABLE outbox_event      ENABLE ROW LEVEL SECURITY;
+-- ALTER TABLE stock_reservation ENABLE ROW LEVEL SECURITY;
+-- ALTER TABLE idempotency_record ENABLE ROW LEVEL SECURITY;
+-- CREATE POLICY tenant_isolation ON outbox_event
+--   USING (tenant_id = current_setting('app.tenant_id', true));
+-- CREATE POLICY tenant_isolation ON stock_reservation
+--   USING (tenant_id = current_setting('app.tenant_id', true));
+
+-- ============================================================
+-- v3.2 新增：支付域三张表（全部新增，不影响存量数据）
+-- ============================================================
+
+-- 支付单：一笔支付尝试。一个订单可有多条（失败后重试换新单），
+-- 但同一时刻最多一条 PENDING，由 uk_payment_order_active 保证。
+CREATE TABLE IF NOT EXISTS shop_payment (
+  id                 BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id          VARCHAR(32)  NOT NULL,
+  pay_no             VARCHAR(40)  NOT NULL,
+  order_id           BIGINT       NOT NULL,
+  order_no           VARCHAR(40)  NOT NULL,
+  customer_id        VARCHAR(64)  NOT NULL,
+  channel            VARCHAR(24)  NOT NULL,
+  channel_trade_no   VARCHAR(96),
+  status             VARCHAR(16)  NOT NULL DEFAULT 'PENDING',  -- PENDING|PAID|FAILED|CLOSED
+  pay_amount_cents   BIGINT       NOT NULL,
+  currency           VARCHAR(8)   DEFAULT 'CNY',
+  expires_at         TIMESTAMP    NULL,
+  paid_at            TIMESTAMP    NULL,
+  failure_code       VARCHAR(48),
+  failure_message    VARCHAR(300),
+  idempotency_key    VARCHAR(160) NOT NULL,
+  created_at         TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+  updated_at         TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+  version            INT          DEFAULT 0,
+  CONSTRAINT uk_payment_tenant_payno UNIQUE (tenant_id, pay_no)
+);
+CREATE INDEX IF NOT EXISTS idx_payment_order      ON shop_payment(tenant_id, order_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_payment_status_exp ON shop_payment(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_payment_stale      ON shop_payment(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_payment_channel_trade ON shop_payment(channel_trade_no);
+-- 同一订单只允许一条可支付单（幂等核心约束）
+CREATE UNIQUE INDEX IF NOT EXISTS uk_payment_order_active ON shop_payment(tenant_id, order_id)
+  WHERE status = 'PENDING';
+
+-- 回调收据：渠道通知的重放屏障。唯一索引是「并发重复投递只入账一次」的根本保证。
+CREATE TABLE IF NOT EXISTS payment_callback_receipt (
+  id            BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id     VARCHAR(32) NOT NULL,
+  payment_id    BIGINT      NOT NULL,
+  channel       VARCHAR(24) NOT NULL,
+  event_id      VARCHAR(96) NOT NULL,
+  outcome       VARCHAR(24) NOT NULL,
+  created_at    TIMESTAMP   DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uk_payment_channel_event UNIQUE (tenant_id, channel, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_receipt_payment ON payment_callback_receipt(payment_id, id);
+CREATE INDEX IF NOT EXISTS idx_receipt_created ON payment_callback_receipt(created_at);
+
+-- 支付台账：只追加的资金流水，用于对账与举证。
+CREATE TABLE IF NOT EXISTS payment_ledger (
+  id                BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id         VARCHAR(32) NOT NULL,
+  payment_id        BIGINT      NOT NULL,
+  pay_no            VARCHAR(40) NOT NULL,
+  order_no          VARCHAR(40) NOT NULL,
+  action            VARCHAR(24) NOT NULL,  -- CREATED|CHARGE_CREATED|PAID|FAILED|CLOSED|REFUNDED|RECONCILE_MISMATCH
+  amount_cents      BIGINT      NOT NULL DEFAULT 0,
+  currency          VARCHAR(8)  DEFAULT 'CNY',
+  channel           VARCHAR(24),
+  channel_trade_no  VARCHAR(96),
+  source            VARCHAR(24),           -- CALLBACK|QUERY_BACKFILL|EXPIRY_JOB|CHARGE|RETRY|ORDER_CANCEL|RECONCILE
+  raw_payload       VARCHAR(4000),
+  occurred_at       TIMESTAMP   DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_payment ON payment_ledger(tenant_id, payment_id, id);
+CREATE INDEX IF NOT EXISTS idx_ledger_payno   ON payment_ledger(pay_no, id);
+CREATE INDEX IF NOT EXISTS idx_ledger_money   ON payment_ledger(action, occurred_at);
+
+-- H2 不支持部分索引（WHERE 子句），上面两条在 H2 下会建全量唯一索引或报错，
+-- 属预期差异：本地测试依赖实体层校验兜底，生产 PostgreSQL 才有真正的部分索引语义。
+-- PostgreSQL 侧建议追加：
+-- ALTER TABLE shop_payment        ENABLE ROW LEVEL SECURITY;
+-- ALTER TABLE payment_ledger      ENABLE ROW LEVEL SECURITY;
+-- ALTER TABLE payment_callback_receipt ENABLE ROW LEVEL SECURITY;
+-- CREATE POLICY tenant_isolation ON shop_payment USING (tenant_id = current_setting('app.tenant_id', true));
+-- CREATE POLICY tenant_isolation ON payment_ledger USING (tenant_id = current_setting('app.tenant_id', true));

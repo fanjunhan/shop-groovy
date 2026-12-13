@@ -1,0 +1,38 @@
+# Gradle
+build/
+.gradle/
+!gradle/wrapper/gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.properties
+
+# IDE
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Java
+*.class
+
+# Logs
+*.log
+*.log.*
+
+# Temp
+*.tmp
+*.bak
+*.swp
+
+# Micronaut
+.micronaut/
+
+# Docker
+.docker/
+
+# Test
+/test-results/
+/test/

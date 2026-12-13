@@ -1,0 +1,53 @@
+# 生产（AWS）配置片段：`MICRONAUT_ENVIRONMENTS=aws` 时生效。
+# 本机/测试不加载本文件，默认走 H2 + InMemoryEventBus。
+micronaut:
+  aws:
+    region: ${AWS_REGION:cn-north-1}      # 海外区如 us-east-1；国内区按实际填
+    config:
+      enabled: true                        # AppConfig / Parameter Store 分布式配置
+      service-id: ${shop.service-id:shop-api}
+  cloudwatch:
+    logging:
+      enabled: true                        # 结构化 JSON 日志直送 CloudWatch Logs
+      log-group: /aws/micronaut/shop-api
+  application:
+    name: shop-api
+
+endpoints:
+  health:
+    enabled: true
+    sensitive: false
+
+metrics:
+  enabled: true
+  export:
+    cloudwatch2:
+      enabled: true                        # Micrometer -> CloudWatch EMF
+      namespace: Acme/Shop
+      step: PT1M
+
+shop:
+  cart:
+    backend: dynamo                        # DynamoCartRepository 生效，否则 JDBC
+    table: ${shop.service-id:shop-api}-cart
+    ttl-days: 30
+  idempotency:
+    table: ${shop.service-id:shop-api}-idempotency
+  dynamo:
+    auto-create: false                     # 生产用 IaC 建表，这里只给本地/Staging 用
+  events:
+    backend: eventbridge                   # EventBridgePublisher 替换 InMemoryEventBus
+    bus: ${shop.service-id:shop-api}-events
+
+# DynamoDB 表设计（生产由 Terraform/CDK 建）：
+#   shop-cart:        pk(HASH) sk(RANGE)，开启 expireAt TTL
+#   shop-idempotency: pk(HASH)，开启 expireAt TTL（7 天）
+# 幂等表也用于 SQS 消费者去重（OrderPlacedConsumer）。
+#
+# ECS Task Role 最小权限：
+#   dynamodb:DescribeTable/GetItem/PutItem/UpdateItem/DeleteItem/Query -> 上述两表
+#   dynamodb:CreateTable/DescribeTimeToLive/UpdateTimeToLive -> 仅 auto-create=true 时
+#   events:PutEvents -> 上述事件总线
+#   ssm:GetParameter(s) -> /config/application*、/aws/reference/secretsmanager/*
+#   secretsmanager:GetSecretValue -> Aurora 主库密码
+#   cloudwatch:PutMetricData、logs:PutLogEvents/DescribeLogStreams/CreateLogStream/CreateLogGroup

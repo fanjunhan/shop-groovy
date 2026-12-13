@@ -1,0 +1,153 @@
+micronaut:
+  application:
+    name: shop-groovy
+  server:
+    port: ${SERVER_PORT:8080}
+    # 优雅下线：配合 ECS Fargate deregistration + ALB deregistration delay
+    shutdown:
+      enabled: true
+      grace-period: ${SHUTDOWN_GRACE:20s}
+    max-request-size: 1MB
+    idle-timeout: 60s
+  metrics:
+    enabled: true
+    # 修复项 4：只保留低基数公共标签，绝不在此处加 tenantId
+    tags:
+      application: shop-groovy
+      env: ${ENVIRONMENT:local}
+
+netty:
+  alloc:
+    type: ${NETTY_ALLOCATOR:pooled}   # MN5 默认 pooled；小内存容器可切 adaptive
+
+endpoints:
+  health:
+    enabled: true
+    sensitive: false
+    details-visible: anonymous
+  metrics:
+    enabled: true
+    sensitive: false
+  info:
+    enabled: true
+
+serde:
+  jackson:
+    serialization-inclusion: non_null
+    serialization:
+      write-dates-as-timestamps: false
+
+datasources:
+  default:
+    url: ${JDBC_URL:`jdbc:h2:mem:shop;DB_CLOSE_DELAY=-1;MODE=PostgreSQL`}
+    username: ${JDBC_USER:sa}
+    password: ${JDBC_PASSWORD:''}
+    driver-class-name: ${JDBC_DRIVER:org.h2.Driver}
+    maximum-pool-size: ${DB_POOL_MAX:20}
+    minimum-idle: ${DB_POOL_MIN:2}
+    connection-timeout: 3000
+    # 生产：Aurora Serverless v2 + RDS Proxy，走 IAM 认证
+    # url: jdbc:postgresql://shop-proxy.proxy-xxxx.rds.amazonaws.com:5432/shop
+
+jpa:
+  default:
+    schema-generate: ${SCHEMA_GENERATE:create-drop}   # 生产用 none + Flyway
+    dialect: ${DB_DIALECT:H2}
+
+shop:
+  inventory:
+    buckets: ${INVENTORY_BUCKETS:10}     # 库存分桶数，缓解热点行争用
+    oversell-protection: true
+  tenant:
+    header: X-Tenant-Id
+    default: public
+    # 生产环境强制要求租户头，缺失直接 400
+    require-header: ${REQUIRE_TENANT:true}
+  order:
+    # 下单后超过该时长未支付 → 订单 EXPIRED + 库存释放
+    pay-ttl: ${ORDER_PAY_TTL:15m}
+    # 预留租约在支付期限之上的额外缓冲，确保对账先看到订单超时再回收预留
+    reservation-ttl: ${ORDER_RESERVATION_TTL:30m}
+
+  # ---------- 修复项 1：幂等 ----------
+  idempotency:
+    # jdbc（本地/测试，默认）| dynamo（生产，跨实例条件写抢占）
+    backend: ${IDEMPOTENCY_BACKEND:jdbc}
+    table: ${IDEMPOTENCY_TABLE:shop-idempotency}
+    # 进行中租约；超时后其他请求可 CAS 接管，避免崩溃请求永久占位
+    lease: ${IDEMPOTENCY_LEASE:60s}
+    # 幂等记录 TTL（DynamoDB 侧；关系库由清理任务处理）
+    ttl: ${IDEMPOTENCY_TTL:24h}
+    # 租约过期记录的兜底扫描开关（分钟级任务）
+    sweep-enabled: ${IDEMPOTENCY_SWEEP:true}
+
+  # ---------- 修复项 2：事务性发件箱 ----------
+  outbox:
+    # 业务侧写 outbox 的开关；关闭则退回直发（仅用于回滚预案，不建议）
+    enabled: ${OUTBOX_ENABLED:true}
+    relay:
+      # 是否在本地/测试自动 drain（无 EventBridgeClient 时由 LocalOutboxRelay 接管）
+      enabled: ${OUTBOX_RELAY_ENABLED:true}
+    poll-interval: ${OUTBOX_POLL_INTERVAL:1s}
+    batch-size: ${OUTBOX_BATCH_SIZE:50}
+    # 认领后超过该时长未结束 → 判定实例崩溃，归还 PENDING 重投
+    claim-timeout: ${OUTBOX_CLAIM_TIMEOUT:120s}
+    # 连续失败达到该次数置 DEAD，等 /admin/outbox 人工重放（不自动重试）
+    max-attempts: ${OUTBOX_MAX_ATTEMPTS:8}
+
+  # 事件出口（outbox relay 的目标）
+  events:
+    backend: ${EVENTS_BACKEND:memory}    # memory（本地/测试）| eventbridge（生产，由 OutboxRelay 投递）
+    bus: ${EVENT_BUS:shop-events}
+    source: ${EVENT_SOURCE:com.acme.shop}
+
+  # ---------- 修复项 3：对账 ----------
+  reconciliation:
+    enabled: ${RECONCILIATION_ENABLED:true}
+    interval: ${RECONCILIATION_INTERVAL:60s}
+    # 宽限期：PENDING_STOCK 超过多久才判定为孤儿。应 > 支付链路正常耗时
+    grace: ${RECONCILIATION_GRACE:5m}
+    batch-size: ${RECONCILIATION_BATCH:200}
+    # 上线前置 true：只记录不释放，观察命中量后再切 false
+    dry-run: ${RECONCILIATION_DRY_RUN:false}
+
+  # ---------- v3.2：支付域 ----------
+  payment:
+    # 可用渠道白名单（逗号分隔）。MOCK 仅用于本地/测试，生产必须移除
+    channels: ${PAYMENT_CHANNELS:MOCK}
+    # 回调原始报文落台账的最大长度，超出截断
+    raw-payload-max: ${PAYMENT_RAW_MAX:2000}
+    jobs:
+      enabled: ${PAYMENT_JOBS_ENABLED:true}
+    # 查单兜底：创建超过 delay 仍 PENDING 就去渠道反查，避免回调丢失导致「付了钱显示未付」
+    backfill:
+      interval: ${PAYMENT_BACKFILL_INTERVAL:30s}
+      delay: ${PAYMENT_BACKFILL_DELAY:30s}
+      # 只回填最近这段时间创建的单，避免全表反复扫
+      lookback: ${PAYMENT_BACKFILL_LOOKBACK:10m}
+    # 过期关单：先 true 观察命中量，确认无误杀再关掉 dry-run
+    close-expired:
+      enabled: ${PAYMENT_CLOSE_ENABLED:true}
+      interval: ${PAYMENT_CLOSE_INTERVAL:60s}
+      dry-run: ${PAYMENT_CLOSE_DRY_RUN:false}
+
+  # ---------- 修复项 4：指标降基数 ----------
+  metrics:
+    # 租户维度指标白名单（大客户 SLA 报表），其余租户只写 EMF 日志
+    tenant-whitelist: ${METRICS_TENANT_WHITELIST:}
+    tenant-metrics-enabled: ${METRICS_TENANT_ENABLED:true}
+
+logger:
+  levels:
+    com.acme.shop: ${LOG_LEVEL:INFO}
+  appenders:
+    console:
+      type: console
+      log-format: '{"ts":"%d{yyyy-MM-dd HH:mm:ss.SSS}","level":"%level","logger":"%logger","trace":"%X{traceId:-}","tenant":"%X{tenant:-}","msg":"%message"}}'
+
+# CloudWatch EMF：租户维度指标专用日志（指标降基数后，租户维度走日志而非 PutMetricData）
+# 需在 CloudWatch 日志组上为该日志流配置 TargetMembers 才会被提取为指标，
+# 未配置时退化为普通日志，不影响业务。
+# loggers:
+#   levels:
+#     TENANT_METRIC: INFO

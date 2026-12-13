@@ -1,0 +1,130 @@
+package com.acme.shop.domain
+
+import com.acme.shop.error.ApiException
+import groovy.transform.CompileStatic
+import io.micronaut.data.annotation.*
+import io.micronaut.serde.annotation.Serdeable
+
+import java.time.Instant
+
+/**
+ * 订单状态机（v3.1 扩展，修复项 3）。
+ *
+ * <pre>
+ *   PENDING_STOCK ──▶ PAID ──▶ FULFILLED
+ *        │              │
+ *        ├──▶ CANCELLED ◀┘        （库存不足 / 用户取消）
+ *        └──▶ EXPIRED             （对账判定：超时未确认，库存已按预留释放）
+ * </pre>
+ *
+ * <p>v3 只有 CREATED → PAID，问题是「扣库存」与「落单」之间以及「落单」「改状态」之间
+ * 若进程崩溃，会留下已扣库存却永远停在 CREATED 的孤儿单，且没有预留记录可供回补。
+ * v3.1 把订单先落 PENDING_STOCK 并同时写 stock_reservation，库存确认成功后才推进到 PAID，
+ * 任何一步中断都由 OrderReconciliationJob 依据预留租约收敛。
+ *
+ * <p>状态迁移<b>必须</b>走 {@code OrderRepository#transition}（条件 UPDATE，带 from 状态），
+ * 返回 0 行即代表竞争失败；本类的方法只负责本地校验与领域语义，不再直接被 Service 赋 status。
+ */
+@CompileStatic
+@Serdeable
+@MappedEntity('shop_order')
+class Order {
+
+    static enum Status {
+        /** 已落库，库存扣减尚未确认 */
+        PENDING_STOCK,
+        /** 库存已确认、支付成功，可以发 order.placed */
+        PAID,
+        FULFILLED,
+        /** 业务主动取消（库存不足 / 用户取消） */
+        CANCELLED,
+        /** 对账判定超时未确认 */
+        EXPIRED
+    }
+
+    @Id @GeneratedValue(GeneratedValue.Type.AUTO)
+    Long id
+
+    @MappedProperty('tenant_id')
+    String tenantId
+
+    @MappedProperty('order_no')
+    String orderNo
+
+    @MappedProperty('customer_id')
+    String customerId
+
+    @MappedProperty('status')
+    Status status = Status.PENDING_STOCK
+
+    @MappedProperty('total_cents')
+    long totalCents
+
+    @MappedProperty('currency')
+    String currency = 'CNY'
+
+    @MappedProperty('idempotency_key')
+    String idempotencyKey
+
+    /** 幂等租约持有者，仅用于排查，不参与业务判断 */
+    @MappedProperty('idem_owner')
+    String idemOwner
+
+    @MappedProperty('cancel_reason')
+    String cancelReason
+
+    @MappedProperty('created_at')
+    Instant createdAt = Instant.now()
+
+    @MappedProperty('expires_at')
+    Instant expiresAt
+
+    @MappedProperty('version')
+    @Version
+    long version
+
+    Order() {}
+
+    /** 库存确认成功 → PAID。只有这个迁移才允许触发 order.placed。 */
+    void markPaid() {
+        ensure(Status.PENDING_STOCK, Status.PAID)
+        status = Status.PAID
+    }
+
+    void markFulfilled() {
+        ensure(Status.PAID, Status.FULFILLED)
+        status = Status.FULFILLED
+    }
+
+    void markCancelled(String reason = null) {
+        if (status != Status.PENDING_STOCK && status != Status.PAID) {
+            throw new ApiException.Conflict(
+                "订单 ${orderNo} 状态 ${status} 不可取消", 'ORDER_STATE_INVALID')
+        }
+        status = Status.CANCELLED
+        cancelReason = reason ?: 'USER_CANCEL'
+    }
+
+    /** 对账专用：只允许从 PENDING_STOCK 迁出，已支付订单绝不会被对账误杀。 */
+    void markExpired() {
+        ensure(Status.PENDING_STOCK, Status.EXPIRED)
+        status = Status.EXPIRED
+        cancelReason = 'RECONCILIATION_TIMEOUT'
+    }
+
+    boolean isTerminal() {
+        status == Status.FULFILLED || status == Status.CANCELLED || status == Status.EXPIRED
+    }
+
+    /** 是否已过支付/确认期限。仅 PENDING_STOCK 有意义。 */
+    boolean isExpired(Instant now = Instant.now()) {
+        status == Status.PENDING_STOCK && expiresAt != null && now.isAfter(expiresAt)
+    }
+
+    private void ensure(Status from, Status to) {
+        if (status != from) {
+            throw new ApiException.Conflict(
+                "订单 ${orderNo} 状态 ${status}，不允许迁移到 ${to}", 'ORDER_STATE_INVALID')
+        }
+    }
+}
