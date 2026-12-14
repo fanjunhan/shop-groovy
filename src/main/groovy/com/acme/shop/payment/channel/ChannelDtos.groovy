@@ -59,4 +59,6 @@ class CallbackResult {
     Long paidAtEpochMilli
     /** 渠道原始报文，落 ledger 留证 */
     String rawBody
+    /** 入账来源：CALLBACK / QUERY_BACKFILL */
+    String source
 }

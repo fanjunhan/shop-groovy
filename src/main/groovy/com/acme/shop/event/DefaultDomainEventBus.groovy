@@ -29,7 +29,7 @@ class DefaultDomainEventBus implements DomainEventBus {
     }
 
     @Override
-    List<DomainEvent> published() { List.unmodifiable(events) }
+    List<DomainEvent> published() { Collections.unmodifiableList(new ArrayList<>(events)) }
 
     /** 测试辅助：清空已记录事件。 */
     void reset() { events.clear() }

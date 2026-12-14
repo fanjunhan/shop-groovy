@@ -1,6 +1,7 @@
 package com.acme.shop.domain
 
 import groovy.transform.CompileStatic
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.data.annotation.*
 
 @CompileStatic
@@ -20,9 +21,11 @@ class OrderItem {
     Long productId
 
     @MappedProperty('sku')
+    @Nullable
     String sku
 
     @MappedProperty('name')
+    @Nullable
     String name
 
     @MappedProperty('qty')

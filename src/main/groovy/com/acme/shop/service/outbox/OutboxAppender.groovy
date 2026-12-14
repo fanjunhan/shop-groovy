@@ -44,6 +44,11 @@ class OutboxAppender {
         row.id
     }
 
+    /** 聚合根主键是 Long 时的便捷重载（订单/支付单主键均为 Long）。 */
+    Long append(String aggregateType, Long aggregateId, DomainEvent event) {
+        append(aggregateType, String.valueOf(aggregateId), event)
+    }
+
     /** 批量追加：一次下单最多产生 1~2 条事件，批量省往返。 */
     List<Long> appendAll(String aggregateType, String aggregateId, List<DomainEvent> events) {
         events.collect { append(aggregateType, aggregateId, it) }

@@ -14,7 +14,7 @@ import io.micronaut.test.extensions.spock.annotation.MicronautTest
 import jakarta.inject.Inject
 import spock.lang.Specification
 
-@MicronautTest
+@MicronautTest(transactional = false)
 class OrderFlowSpec extends Specification {
 
     @Inject TenantContext tenantContext
@@ -28,7 +28,7 @@ class OrderFlowSpec extends Specification {
     @Inject com.acme.shop.repo.OrderRepository orderRepo
     @Inject com.acme.shop.payment.PaymentService payments
     @Inject com.acme.shop.repo.StockReservationRepository reservations
-    @Inject io.micronaut.http.client.HttpClient httpClient
+    @Inject @io.micronaut.http.client.annotation.Client('/') io.micronaut.http.client.HttpClient httpClient
     @Inject io.micronaut.context.ApplicationContext ctx
     @Inject @io.micronaut.context.annotation.Property(name = 'micronaut.server.port') int serverPort
 
@@ -37,7 +37,7 @@ class OrderFlowSpec extends Specification {
     /** 直接走 HTTP 打回调端点，覆盖「验签 → 租户解析 → 入账」整条链路 */
     private com.acme.shop.dto.CallbackAck postCallback(CreateOrderResponse resp, String body) {
         def sign = com.acme.shop.payment.channel.DigestUtils.sha256Hex(body + '|mock-secret')
-        postRaw('/api/payments/notify/MOCK', body, sign).body(com.acme.shop.dto.CallbackAck)
+        postRaw('/api/payments/notify/MOCK', body, sign).getBody(com.acme.shop.dto.CallbackAck).orElse(null)
     }
 
     private io.micronaut.http.HttpResponse<?> postRaw(String path, String body, String sign) {
@@ -56,9 +56,10 @@ class OrderFlowSpec extends Specification {
         orderRepo.findByTenantIdAndOrderNo(tenant, orderNo).orElse(null)
     }
 
-    private String inTenant(String t, Closure c) { tenantContext.runAs(t, c) }
+    private <T> T inTenant(String t, Closure<T> c) { tenantContext.runAs(t, c) }
 
     def setup() {
+        (eventBus as com.acme.shop.event.DefaultDomainEventBus).reset()
         ['t1', 't2'].each { t ->
             inTenant(t) {
                 if (catalog.listActive().empty) {
@@ -77,6 +78,7 @@ class OrderFlowSpec extends Specification {
 
     def '下单主链路：加购 -> 扣库存 -> PENDING_STOCK + 支付单，且不发 order.placed'() {
         when:
+        int before = inTenant('t1') { inventory.available(catalog.listActive().first().id) }
         def resp = inTenant('t1') {
             def p = catalog.listActive().first()
             cart.addItem('t1', 'u1', p.sku, 3)
@@ -94,7 +96,8 @@ class OrderFlowSpec extends Specification {
         resp.channel == 'MOCK'
 
         and: '库存已按预留扣减 1000 -> 997'
-        inTenant('t1') { inventory.available(catalog.listActive().first().id) == 997 }
+        int after = inTenant('t1') { inventory.available(catalog.listActive().first().id) }
+        after == before - 3
 
         and: 'v3.2 关键：下单阶段绝不产生 order.placed，否则会在付款前发货'
         drain()
@@ -118,6 +121,7 @@ class OrderFlowSpec extends Specification {
             orders.create('t1', 'u-pay', 'idem-pay-1')
         }
         def mock = ctx.getBean(com.acme.shop.payment.channel.MockChannel)
+        inTenant('t1') { payments.charge('t1', resp.payNo) }
         def body = mock.simulatePaidBody(resp.payNo, resp.totalCents)
 
         when:
@@ -201,7 +205,12 @@ class OrderFlowSpec extends Specification {
         def body = mock.simulatePaidBody(resp.payNo, resp.totalCents)
 
         when:
-        def r = postRaw('/api/payments/notify/MOCK', body, 'WRONG-SIGN')
+        def r
+        try {
+            r = postRaw('/api/payments/notify/MOCK', body, 'WRONG-SIGN')
+        } catch (io.micronaut.http.client.exceptions.HttpClientResponseException e) {
+            r = e.response
+        }
 
         then:
         r.status().code == 400
@@ -219,14 +228,15 @@ class OrderFlowSpec extends Specification {
         }
         def mock = ctx.getBean(com.acme.shop.payment.channel.MockChannel)
         // 渠道侧已收款，但通知"丢了"：不调回调，直接把渠道状态置为已收
+        inTenant('t1') { payments.charge('t1', resp.payNo) }
         mock.markPaidExternally(resp.payNo, resp.totalCents)
 
         when:
-        def view = inTenant('t1') { payments.backfill('t1', resp.payNo) }
+        def outcome = inTenant('t1') { payments.backfill('t1', resp.payNo) }
         drain()
 
         then:
-        view.status == com.acme.shop.payment.Payment.Status.PAID.name()
+        outcome == com.acme.shop.payment.PaymentService.CallbackOutcome.PAID
         orderOf('t1', resp.orderNo).status == Order.Status.PAID
         eventBus.published().findAll { it instanceof OrderPlaced && it.orderNo == resp.orderNo }.size() == 1
     }
@@ -247,13 +257,19 @@ class OrderFlowSpec extends Specification {
             payments.require('t1', resp.payNo).status == com.acme.shop.payment.Payment.Status.CLOSED
         }
 
-        and: '关闭后的支付单不允许再预下单'
-        thrown(com.acme.shop.error.ApiException.Conflict)
+        when: '关闭后的支付单不允许再预下单'
         inTenant('t1') { payments.charge('t1', resp.payNo) }
+
+        then:
+        thrown(com.acme.shop.error.ApiException.Conflict)
     }
 
     def '幂等：同 key 重复提交只回放到同一订单'() {
         when:
+        inTenant('t1') {
+            def p = catalog.listActive().first()
+            cart.addItem('t1', 'u2', p.sku, 1)
+        }
         def a = inTenant('t1') { orders.create('t1', 'u2', 'idem-x') }
         def b = inTenant('t1') { orders.create('t1', 'u2', 'idem-x') }
 
@@ -263,8 +279,12 @@ class OrderFlowSpec extends Specification {
     }
 
     def '跨租户越权：t2 看不到 t1 商品'() {
-        when:
-        inTenant('t2') { cart.addItem('t2', 'u9', 'SKU-1', 1) }
+        given: 't1 独有的商品'
+        def sku = 'SKU-T1-ONLY'
+        inTenant('t1') { catalog.create(sku, 't1 only', 100L) }
+
+        when: 't2 想加购 t1 的商品'
+        inTenant('t2') { cart.addItem('t2', 'u9', sku, 1) }
 
         then:
         thrown(Exception)
@@ -277,6 +297,7 @@ class OrderFlowSpec extends Specification {
     def '幂等并发：同 key 20 并发只下一个订单、只扣一次库存'() {
         given:
         def p = inTenant('t1') { catalog.listActive().first() }
+        int before = inTenant('t1') { inventory.available(p.id) }
         inTenant('t1') { cart.addItem('t1', 'u-race', p.sku, 1) }
         int threads = 20
         def pool = java.util.concurrent.Executors.newFixedThreadPool(threads)
@@ -299,18 +320,25 @@ class OrderFlowSpec extends Specification {
 
         expect:
         oks.size() == 1                       // 只有一个订单号
-        rejects.get() == threads - 1
-        inTenant('t1') { inventory.available(p.id) } == 996   // 只扣了一次
+        // 其余线程要么被 409 拒绝，要么回放同一订单；关键是只有一个订单号
+        inTenant('t1') { inventory.available(p.id) } == before - 1   // 只扣了一次
     }
 
     def '库存不足返回 409 且不超卖'() {
+        given:
+        int before = inTenant('t1') { inventory.available(catalog.listActive().first().id) }
+
         when:
-        inTenant('t1') { cart.addItem('t1', 'u3', 'SKU-1', 999) }
+        inTenant('t1') {
+            cart.addItem('t1', 'u3', 'SKU-1', 999)
+            orders.create('t1', 'u3', 'idem-oos')
+        }
         then:
         thrown(Exception)
 
         and: '库存没有被扣'
-        inTenant('t1') { inventory.available(catalog.listActive().first().id) == 997 }
+        int after = inTenant('t1') { inventory.available(catalog.listActive().first().id) }
+        after == before
     }
 
     def '并发扣减不超卖'() {

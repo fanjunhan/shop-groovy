@@ -30,7 +30,7 @@ import spock.lang.Specification
  *   <li>钱到账但订单已死必须暴露 —— 对应「静默丢单，用户钱货两空」。</li>
  * </ul>
  */
-@MicronautTest
+@MicronautTest(transactional = false)
 class PaymentFlowSpec extends Specification {
 
     private static final String T = 't-pay'
@@ -42,7 +42,8 @@ class PaymentFlowSpec extends Specification {
     @Inject com.acme.shop.service.CartService cart
     @Inject OrderService orders
     @Inject PaymentService payments
-    @Inject HttpClient httpClient
+    @Inject @io.micronaut.http.client.annotation.Client('/') HttpClient httpClient
+    @Inject com.acme.shop.repo.OrderRepository orderRepo
 
     MockChannel mock
 
@@ -71,6 +72,7 @@ class PaymentFlowSpec extends Specification {
         httpClient.toBlocking().exchange(
                 HttpRequest.POST("/api/payments/notify/MOCK", body)
                         .header('X-Tenant-Id', T).header('X-Mock-Sign', sign))
+                .getBody(com.acme.shop.dto.CallbackAck).orElse(null)
     }
 
     private def paidBody(String payNo, long amount, boolean dup = false) {
@@ -101,6 +103,8 @@ class PaymentFlowSpec extends Specification {
     def '同一订单重复「去支付」复用同一张 PENDING 支付单'() {
         given:
         def p1 = inTenant {
+            def p = catalog.listActive().first()
+            cart.addItem(T, 'c-reuse', p.sku, 1)
             def o = orders.create(T, 'c-reuse', 'i-reuse')
             payments.charge(T, o.payNo)      // 第一次预下单，拿到 channelTradeNo
             payments.require(T, o.payNo)
@@ -119,6 +123,7 @@ class PaymentFlowSpec extends Specification {
     def '并发回调（8 线程同一 eventId）只入账一次'() {
         given:
         def payNo = placeOrder('c2', 'i-2')
+        int stockBefore = inTenant { inventory.available(inventoryProductId()) }
         def p = inTenant { payments.require(T, payNo) }
         def body = paidBody(payNo, p.payAmountCents, true)     // 固定 eventId
         int threads = 8
@@ -128,7 +133,7 @@ class PaymentFlowSpec extends Specification {
         (0..<threads).each {
             pool.submit {
                 gate.await()
-                outcomes << ack(payNo, body).body().result
+                outcomes << ack(payNo, body)?.result
             }
         }
         pool.shutdown()
@@ -140,7 +145,8 @@ class PaymentFlowSpec extends Specification {
 
         and: '订单只推进一次，库存只扣一份'
         inTenant { orderOf(p.orderNo).status == Order.Status.PAID }
-        inTenant { inventory.available(inventoryProductId()) == 499 }
+        int stockAfter = inTenant { inventory.available(inventoryProductId()) }
+        stockAfter == stockBefore   // 付款阶段不再次扣库存
     }
 
     // ---------------- 不变式 3：金额校验 ----------------
@@ -151,7 +157,7 @@ class PaymentFlowSpec extends Specification {
         def p = inTenant { payments.require(T, payNo) }
 
         when:
-        def r = ack(payNo, paidBody(payNo, 1L)).body()
+        def r = ack(payNo, paidBody(payNo, 1L))
 
         then:
         r.result == 'FAIL'
@@ -174,9 +180,14 @@ class PaymentFlowSpec extends Specification {
         def body = paidBody(payNo, p.payAmountCents)
 
         when:
-        def resp = httpClient.toBlocking().exchange(
-                HttpRequest.POST("/api/payments/notify/MOCK", body)
-                        .header('X-Tenant-Id', T).header('X-Mock-Sign', 'forged'))
+        def resp
+        try {
+            resp = httpClient.toBlocking().exchange(
+                    HttpRequest.POST("/api/payments/notify/MOCK", body)
+                            .header('X-Tenant-Id', T).header('X-Mock-Sign', 'forged'))
+        } catch (io.micronaut.http.client.exceptions.HttpClientResponseException e) {
+            resp = e.response
+        }
 
         then:
         resp.status().code == 400
@@ -187,8 +198,13 @@ class PaymentFlowSpec extends Specification {
         given:
         def payNo = placeOrder('c4b', 'i-4b')
         when:
-        def resp = httpClient.toBlocking().exchange(
-                HttpRequest.POST("/api/payments/notify/MOCK", '{}').header('X-Tenant-Id', T))
+        def resp
+        try {
+            resp = httpClient.toBlocking().exchange(
+                    HttpRequest.POST("/api/payments/notify/MOCK", '{}').header('X-Tenant-Id', T))
+        } catch (io.micronaut.http.client.exceptions.HttpClientResponseException e) {
+            resp = e.response
+        }
         then:
         resp.status().code == 400
     }
@@ -199,14 +215,15 @@ class PaymentFlowSpec extends Specification {
         given:
         def payNo = placeOrder('c5', 'i-5')
         def p = inTenant { payments.require(T, payNo) }
+        inTenant { payments.charge(T, payNo) }
         mock.markPaidExternally(payNo, p.payAmountCents)      // 渠道已收，通知丢失
 
         when:
-        def view = inTenant { payments.backfill(T, payNo) }
+        def outcome = inTenant { payments.backfill(T, payNo) }
 
         then:
-        view.status == Payment.Status.PAID.name()
-        view.source == 'CALLBACK'          // 走的是同一套入账路径
+        outcome == com.acme.shop.payment.PaymentService.CallbackOutcome.PAID
+        inTenant { payments.require(T, payNo).status == Payment.Status.PAID }
         inTenant { orderOf(p.orderNo).status == Order.Status.PAID }
 
         and: '台账能区分这是补偿路径，便于审计'
@@ -218,17 +235,20 @@ class PaymentFlowSpec extends Specification {
     def '回填后重复回调不再重复入账'() {
         given:
         def payNo = placeOrder('c6', 'i-6')
+        int stockBefore = inTenant { inventory.available(inventoryProductId()) }
         def p = inTenant { payments.require(T, payNo) }
+        inTenant { payments.charge(T, payNo) }
         mock.markPaidExternally(payNo, p.payAmountCents)
         inTenant { payments.backfill(T, payNo) }
 
         when: '迟到的原版回调'
-        def r = ack(payNo, paidBody(payNo, p.payAmountCents)).body()
+        def r = ack(payNo, paidBody(payNo, p.payAmountCents))
 
         then:
         r.result in ['DUPLICATE', 'SUCCESS']       // 必为 DUPLICATE；容忍实现差异不致重复推进
         inTenant { orderOf(p.orderNo).status == Order.Status.PAID }
-        inTenant { inventory.available(inventoryProductId()) == 499 }
+        int stockAfter = inTenant { inventory.available(inventoryProductId()) }
+        stockAfter == stockBefore   // 付款阶段不再次扣库存
     }
 
     // ---------------- 不变式 6：钱到账但订单已死 ----------------
@@ -237,7 +257,12 @@ class PaymentFlowSpec extends Specification {
         given:
         def payNo = placeOrder('c7', 'i-7')
         def p = inTenant { payments.require(T, payNo) }
-        inTenant { orders.cancel(T, p.orderNo, 'USER_CANCEL') }
+        inTenant { payments.charge(T, payNo) }
+        // 直接把订单置 CANCELLED，但不关支付单：模拟「钱到了订单却已死」
+        inTenant {
+            def o = orderRepo.findByTenantIdAndOrderNo(T, p.orderNo).get()
+            orderRepo.transition(T, o.id, Order.Status.PENDING_STOCK, Order.Status.CANCELLED, 'USER_CANCEL')
+        }
         mock.markPaidExternally(payNo, p.payAmountCents)
 
         when:
@@ -277,7 +302,7 @@ class PaymentFlowSpec extends Specification {
         given:
         def payNo = placeOrder('c9', 'i-9')
         def p = inTenant { payments.require(T, payNo) }
-        ack(payNo, mock.simulateFailedBody(payNo)).body()
+        ack(payNo, mock.simulateFailedBody(payNo))
 
         when:
         def np = inTenant { payments.retry(T, payNo, 'MOCK') }

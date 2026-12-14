@@ -1,6 +1,7 @@
 package com.acme.shop.payment.repo
 
 import com.acme.shop.payment.Payment
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.data.annotation.Query
 import io.micronaut.data.jdbc.annotation.JdbcRepository
 import io.micronaut.data.model.query.builder.sql.Dialect
@@ -33,7 +34,7 @@ interface PaymentRepository extends CrudRepository<Payment, Long> {
      * 本更新不生效，避免用后到的预下单结果覆盖已入账的渠道交易号。
      */
     @Query('UPDATE shop_payment SET channel_trade_no = :channelTradeNo, updated_at = :now WHERE id = :id AND tenant_id = :tenantId AND status = \'PENDING\' AND (channel_trade_no IS NULL OR channel_trade_no = \'\')')
-    int bindChannelTradeNo(String tenantId, Long id, String channelTradeNo, Instant now)
+    int bindChannelTradeNo(String tenantId, Long id, @Nullable String channelTradeNo, Instant now)
 
     /** PENDING → PAID。
     /**
@@ -44,14 +45,14 @@ interface PaymentRepository extends CrudRepository<Payment, Long> {
               SET status = 'PAID', channel_trade_no = :channelTradeNo, paid_at = :paidAt,
                   updated_at = :now, version = version + 1
               WHERE id = :id AND tenant_id = :tenantId AND status = 'PENDING' ''')
-    int markPaid(String tenantId, Long id, String channelTradeNo, Instant paidAt, Instant now)
+    int markPaid(String tenantId, Long id, @Nullable String channelTradeNo, @Nullable Instant paidAt, Instant now)
 
     /** PENDING → 终态（FAILED / CLOSED），一次 SQL 原子判断，供关单与失败回调共用。 */
     @Query('''UPDATE shop_payment
               SET status = :to, failure_code = :code, failure_message = :message,
                   updated_at = :now, version = version + 1
               WHERE id = :id AND tenant_id = :tenantId AND status = 'PENDING' ''')
-    int markTerminal(String tenantId, Long id, Payment.Status to, String code, String message, Instant now)
+    int markTerminal(String tenantId, Long id, Payment.Status to, @Nullable String code, @Nullable String message, Instant now)
 
     /** 关单任务扫描：过期的 PENDING 支付单。 */
     @Query('''SELECT * FROM shop_payment

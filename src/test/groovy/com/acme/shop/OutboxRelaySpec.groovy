@@ -30,12 +30,13 @@ import java.util.concurrent.atomic.AtomicInteger
  * 若你的 H2 版本报语法错，请把 test datasource 换成 PostgreSQL Testcontainer，
  * 那是更贴近生产的选择（见 README）。
  */
-@MicronautTest
+@MicronautTest(transactional = false)
 class OutboxRelaySpec extends Specification {
 
     @Inject OutboxRepository outbox
     @Inject LocalOutboxRelay relay
     @Inject DomainEventBus eventBus
+    @Inject EventTypeRegistry registry
 
     private static final String TENANT = 't-outbox'
 
@@ -198,6 +199,9 @@ class OutboxRelaySpec extends Specification {
     def '人工重放：DEAD → PENDING 后可被重新投递'() {
         given:
         def row = pending('order.placed', '10', 'SO-10')
+        def e = outbox.findById(row.id).get()
+        e.claimedBy = 'owner-A'       // markFailed 带 claimed_by CAS 条件
+        outbox.update(e)
         outbox.markFailed(row.id, 'owner-A', OutboxEvent.Status.DEAD.name(), Instant.now(), 'give up')
 
         when:
@@ -219,8 +223,10 @@ class OutboxRelaySpec extends Specification {
         given:
         outbox.save(new OutboxEvent('t-other', 'ORDER', '11', 'order.placed', '{}'))
         outbox.save(new OutboxEvent(TENANT, 'ORDER', '12', 'order.placed', '{}'))
-        outbox.markFailed(outbox.findByTenantIdAndStatusOrderByIdDesc('t-other', OutboxEvent.Status.PENDING, 10).first().id,
-                'x', OutboxEvent.Status.DEAD.name(), Instant.now(), 'e')
+        def otherRow = outbox.findByTenantIdAndStatusOrderByIdDesc('t-other', OutboxEvent.Status.PENDING, 10).first()
+        otherRow.claimedBy = 'x'      // markFailed 带 claimed_by CAS 条件
+        outbox.update(otherRow)
+        outbox.markFailed(otherRow.id, 'x', OutboxEvent.Status.DEAD.name(), Instant.now(), 'e')
 
         expect:
         outbox.findByTenantIdAndStatusOrderByIdDesc(TENANT, OutboxEvent.Status.DEAD, 10).empty

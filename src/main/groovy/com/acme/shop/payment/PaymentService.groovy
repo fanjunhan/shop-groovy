@@ -14,6 +14,7 @@ import com.acme.shop.payment.repo.PaymentLedgerRepository
 import com.acme.shop.payment.repo.PaymentRepository
 import com.acme.shop.repo.CartRepository
 import com.acme.shop.repo.OrderRepository
+import com.acme.shop.service.StockReservationSupport
 import com.acme.shop.service.outbox.OutboxAppender
 import com.acme.shop.tenancy.TenantContext
 import groovy.transform.CompileStatic
@@ -58,6 +59,7 @@ class PaymentService {
     private final CartRepository cart
     private final ChannelRouter router
     private final OutboxAppender outbox
+    private final StockReservationSupport stockReservations
     private final TenantContext tenantContext
     private final int rawPayloadMax
 
@@ -68,6 +70,7 @@ class PaymentService {
                    CartRepository cart,
                    ChannelRouter router,
                    OutboxAppender outbox,
+                   StockReservationSupport stockReservations,
                    TenantContext tenantContext,
                    @io.micronaut.core.annotation.Nullable @io.micronaut.context.annotation.Property(name = 'shop.payment.raw-payload-max', defaultValue = '2000') int rawPayloadMax) {
         this.payments = payments
@@ -77,6 +80,7 @@ class PaymentService {
         this.cart = cart
         this.router = router
         this.outbox = outbox
+        this.stockReservations = stockReservations
         this.tenantContext = tenantContext
         this.rawPayloadMax = rawPayloadMax
     }
@@ -107,7 +111,7 @@ class PaymentService {
         ChargeResult r = ch.create(req)
 
         // 回填渠道交易号（可能晚于回调到达；此时支付单已 PAID，回填失败无妨）
-        int n = payments.bindChannelTradeNo(tenantId, p.id, r.channelTradeNo)
+        int n = payments.bindChannelTradeNo(tenantId, p.id, r.channelTradeNo, Instant.now())
         ledger.save(new PaymentLedger(tenantId, p.id, p.payNo, p.orderNo, PaymentLedger.Action.CHARGE_CREATED,
                 0L, p.currency, p.channel, r.channelTradeNo, 'CHARGE',
                 PaymentLedger.truncate(r.rawResponse, rawPayloadMax)))
@@ -148,7 +152,7 @@ class PaymentService {
             log.error('AMOUNT MISMATCH payNo={} local={} channel={}', p.payNo, p.payAmountCents, cb.amountCents)
             ledger.save(new PaymentLedger(tenantId, p.id, p.payNo, p.orderNo,
                     PaymentLedger.Action.RECONCILE_MISMATCH, cb.amountCents ?: 0L, p.currency,
-                    p.channel, cb.channelTradeNo, SRC_CALLBACK, "amount mismatch: ${e.message}"))
+                    p.channel, cb.channelTradeNo, (cb.source ?: SRC_CALLBACK), "amount mismatch: ${e.message}"))
             // 不抛异常：已插收据，避免渠道无限重投；但必须告警人工介入
             return CallbackOutcome.AMOUNT_MISMATCH
         }
@@ -156,9 +160,9 @@ class PaymentService {
         // ③ 按渠道状态分派
         switch (cb.status) {
             case 'SUCCESS': return confirmPaid(tenantId, p, cb.channelTradeNo,
-                    Instant.ofEpochMilli(cb.paidAtEpochMilli ?: System.currentTimeMillis()), SRC_CALLBACK, cb.rawBody)
-            case 'FAILED':  return failPayment(tenantId, p, 'CHANNEL_REJECTED', '渠道返回支付失败', SRC_CALLBACK, cb.rawBody)
-            case 'CLOSED':  return failPayment(tenantId, p, 'CHANNEL_CLOSED', '渠道侧已关单', SRC_CALLBACK, cb.rawBody)
+                    Instant.ofEpochMilli(cb.paidAtEpochMilli ?: System.currentTimeMillis()), (cb.source ?: SRC_CALLBACK), cb.rawBody)
+            case 'FAILED':  return failPayment(tenantId, p, 'CHANNEL_REJECTED', '渠道返回支付失败', (cb.source ?: SRC_CALLBACK), cb.rawBody)
+            case 'CLOSED':  return failPayment(tenantId, p, 'CHANNEL_CLOSED', '渠道侧已关单', (cb.source ?: SRC_CALLBACK), cb.rawBody)
             default:
                 log.warn('unknown callback status {} payNo={}', cb.status, p.payNo)
                 return CallbackOutcome.IGNORED
@@ -198,7 +202,7 @@ class PaymentService {
         // 预留转正确认：之后对账不会再释放这批库存
         int committed = 0
         tenantContext.runAs(tenantId) {
-            committed = com.acme.shop.service.StockReservationSupport.commitByOrder(tenantId, p.orderId)
+            committed = stockReservations.commitByOrder(tenantId, p.orderId)
         }
         if (committed == 0) {
             log.error('NO RESERVATION TO COMMIT orderNo={} —— 库存可能已被对账释放，需人工核对', p.orderNo)
@@ -255,13 +259,13 @@ class PaymentService {
             def cb = new CallbackResult(eventId: "BACKFILL-${p.payNo}", outTradeNo: p.payNo,
                     channelTradeNo: q.channelTradeNo, status: 'SUCCESS',
                     amountCents: q.paidAmountCents, paidAtEpochMilli: System.currentTimeMillis(),
-                    rawBody: q.rawResponse)
+                    rawBody: q.rawResponse, source: SRC_QUERY)
             return onCallback(tenantId, cb)
         }
         if (q.isFailed()) {
             def cb = new CallbackResult(eventId: "BACKFILL-${p.payNo}", outTradeNo: p.payNo,
                     channelTradeNo: q.channelTradeNo, status: 'FAILED', amountCents: 0L,
-                    paidAtEpochMilli: null, rawBody: q.rawResponse)
+                    paidAtEpochMilli: null, rawBody: q.rawResponse, source: SRC_QUERY)
             return onCallback(tenantId, cb)
         }
         CallbackOutcome.STILL_PENDING
@@ -337,6 +341,11 @@ class PaymentService {
         payments.findByTenantIdAndPayNo(tenantId, payNo).orElseThrow {
             new ApiException.NotFound("支付单 $payNo 不存在", 'PAYMENT_NOT_FOUND')
         }
+    }
+
+    /** 按支付单号查询（测试/运维用的只读便捷方法）。 */
+    Optional<Payment> findByTenantIdAndPayNo(String tenantId, String payNo) {
+        payments.findByTenantIdAndPayNo(tenantId, payNo)
     }
 
     List<Payment> listByOrder(String tenantId, Long orderId) {

@@ -4,11 +4,13 @@ import com.acme.shop.service.IdempotencyService.IdemRecord
 import com.acme.shop.service.IdempotencyService.Store
 import groovy.transform.CompileStatic
 import io.micronaut.context.annotation.Requires
+import io.micronaut.data.connection.annotation.Connectable
 import jakarta.inject.Singleton
 
 import javax.sql.DataSource
 import java.sql.Connection
 import java.sql.ResultSet
+import java.sql.SQLException
 
 /**
  * 幂等存储的关系库实现（本地 / 测试 / 未接 AWS 的环境）。
@@ -22,12 +24,12 @@ import java.sql.ResultSet
  * </ul>
  * 之所以不用「先 SELECT 再决定」，正是因为那正是本修复要消除的 TOCTOU。
  *
- * <p>SQL 用 H2(PostgreSQL 模式) 与 PostgreSQL 16+ 共有的语法；
- * {@code ON CONFLICT} 在 H2 的 PostgreSQL 兼容模式下支持，若本地 H2 版本不支持，
- * 请把 test 环境的 datasource 换成 PostgreSQL Testcontainer（推荐，见 README）。
+ * <p>SQL 用 H2(PostgreSQL 模式) 与 PostgreSQL 16+ 共有的语法。
+ * 抢占用 INSERT ... WHERE NOT EXISTS + 唯一键冲突兜底，避免依赖 H2 不支持的 ON CONFLICT。
  */
 @CompileStatic
 @Singleton
+@Connectable
 @Requires(property = 'shop.idempotency.backend', notEquals = 'dynamo')
 class IdempotencyJdbcStore implements Store {
 
@@ -38,12 +40,30 @@ class IdempotencyJdbcStore implements Store {
     }
 
     @Override
-    boolean tryAcquire(String pk, String requestHash, long leaseUntil, long expiresAt) {
-        int n = update('''INSERT INTO idempotency_record
-                   (pk, status, request_hash, owner_token, lease_until, created_at, expires_at)
-                   VALUES (?, 'IN_PROGRESS', ?, ?, ?, CURRENT_TIMESTAMP, ?)
-                   ON CONFLICT (pk) DO NOTHING''',
-                pk, requestHash, UUID.randomUUID().toString(), leaseUntil, expiresAt)
+    boolean tryAcquire(String pk, String requestHash, String owner, long leaseUntil, long expiresAt) {
+        try {
+            // NOT EXISTS 挡住常规重复提交；并发下唯一键兜底（捕获 duplicate key 即视为未抢到）
+            int n = update('''INSERT INTO idempotency_record
+                       (pk, status, request_hash, owner_token, lease_until, created_at, expires_at)
+                       SELECT ?, 'IN_PROGRESS', ?, ?, ?, CURRENT_TIMESTAMP, ?
+                       WHERE NOT EXISTS (SELECT 1 FROM idempotency_record WHERE pk = ?)''',
+                    pk, requestHash, owner, leaseUntil, expiresAt, pk)
+            return n == 1
+        } catch (SQLException e) {
+            if (isDuplicateKey(e)) {
+                return false
+            }
+            throw e
+        }
+    }
+
+    @Override
+    boolean takeoverIfOwner(String pk, String oldOwner, String newOwner, long leaseUntil) {
+        int n = update('''UPDATE idempotency_record
+                          SET owner_token = ?, lease_until = ?, status = 'IN_PROGRESS',
+                              response_json = NULL, response_status = NULL
+                          WHERE pk = ? AND owner_token = ?''',
+                newOwner, leaseUntil, pk, oldOwner)
         n == 1
     }
 
@@ -51,7 +71,7 @@ class IdempotencyJdbcStore implements Store {
     IdemRecord load(String pk) {
         query('''SELECT pk, status, request_hash, owner_token, response_json,
                         response_status, lease_until
-                 FROM idempotency_record WHERE pk = ?''', pk) { ResultSet rs ->
+                 FROM idempotency_record WHERE pk = ?''', { ResultSet rs ->
             if (!rs.next()) return null
             def r = new IdemRecord()
             r.pk = rs.getString('pk')
@@ -63,7 +83,7 @@ class IdempotencyJdbcStore implements Store {
             r.responseStatus = rs.wasNull() ? null : st
             r.leaseUntil = rs.getLong('lease_until')
             r
-        }
+        }, pk)
     }
 
     @Override
@@ -92,12 +112,22 @@ class IdempotencyJdbcStore implements Store {
 
     /** 测试辅助：手工插入一条进行中记录（可指定已过期的租约，用于构造接管场景）。 */
     void insertForTest(String pk, String hash, String owner, long leaseUntil) {
-        update('''INSERT INTO idempotency_record
-                   (pk, status, request_hash, owner_token, lease_until, created_at, expires_at)
-                   VALUES (?, 'IN_PROGRESS', ?, ?, ?, CURRENT_TIMESTAMP, ?)
-                   ON CONFLICT (pk) DO UPDATE SET owner_token = EXCLUDED.owner_token,
-                                                  lease_until = EXCLUDED.lease_until''',
-                pk, hash, owner, leaseUntil, leaseUntil + 3600)
+        int n = update('''UPDATE idempotency_record
+                          SET status = 'IN_PROGRESS', request_hash = ?, owner_token = ?,
+                              lease_until = ?, expires_at = ?
+                          WHERE pk = ?''',
+                hash, owner, leaseUntil, leaseUntil + 3600, pk)
+        if (n == 0) {
+            update('''INSERT INTO idempotency_record
+                       (pk, status, request_hash, owner_token, lease_until, created_at, expires_at)
+                       VALUES (?, 'IN_PROGRESS', ?, ?, ?, CURRENT_TIMESTAMP, ?)''',
+                    pk, hash, owner, leaseUntil, leaseUntil + 3600)
+        }
+    }
+
+    private static boolean isDuplicateKey(SQLException e) {
+        String state = e.sqlState
+        state == '23505' || state == '23000' || e.message?.toLowerCase()?.contains('unique')
     }
 
     private int update(String sql, Object... params) {

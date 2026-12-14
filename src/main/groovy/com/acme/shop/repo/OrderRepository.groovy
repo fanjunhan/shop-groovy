@@ -1,6 +1,7 @@
 package com.acme.shop.repo
 
 import com.acme.shop.domain.Order
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.data.annotation.Query
 import io.micronaut.data.jdbc.annotation.JdbcRepository
 import io.micronaut.data.model.query.builder.sql.Dialect
@@ -23,6 +24,12 @@ interface OrderRepository extends CrudRepository<Order, Long> {
 
     Optional<Order> findByTenantIdAndOrderNo(String tenantId, String orderNo)
 
+    Optional<Order> findByTenantIdAndId(String tenantId, Long id)
+
+    /** 测试辅助：把订单创建时间推到指定时刻（对账宽限期用） */
+    @Query('UPDATE shop_order SET created_at = :when WHERE id = :id')
+    int backdate(Long id, Instant when)
+
     Optional<Order> findByTenantIdAndIdempotencyKey(String tenantId, String idempotencyKey)
 
     List<Order> findByTenantIdAndCustomerIdOrderByCreatedAtDesc(String tenantId, String customerId)
@@ -37,7 +44,7 @@ interface OrderRepository extends CrudRepository<Order, Long> {
     @Query('''UPDATE shop_order
               SET status = :to, version = version + 1, cancel_reason = :cancelReason
               WHERE id = :id AND tenant_id = :tenantId AND status = :from''')
-    int transition(String tenantId, Long id, Order.Status from, Order.Status to, String cancelReason)
+    int transition(String tenantId, Long id, Order.Status from, Order.Status to, @Nullable String cancelReason)
 
     /**
      * 多源状态迁移：仅当当前状态在 froms 中才迁移（一次 SQL、原子判断）。

@@ -15,13 +15,13 @@ import java.time.Instant
 @Serdeable
 class PaymentCreated implements DomainEvent {
 
-    private String eventId = UUID.randomUUID().toString()
-    private String tenantId
-    private Instant occurredAt = Instant.now()
-    private String payNo
-    private String orderNo
-    private String channel
-    private long amountCents
+    String eventId = UUID.randomUUID().toString()
+    String tenantId
+    Instant occurredAt = Instant.now()
+    String payNo
+    String orderNo
+    String channel
+    long amountCents
 
     PaymentCreated() {}
 
@@ -53,18 +53,18 @@ class PaymentCreated implements DomainEvent {
 @Serdeable
 class PaymentSucceeded implements DomainEvent {
 
-    private String eventId = UUID.randomUUID().toString()
-    private String tenantId
-    private Instant occurredAt = Instant.now()
-    private String payNo
-    private String orderNo
-    private String customerId
-    private long amountCents
-    private String currency
-    private String channel
-    private String channelTradeNo
+    String eventId = UUID.randomUUID().toString()
+    String tenantId
+    Instant occurredAt = Instant.now()
+    String payNo
+    String orderNo
+    String customerId
+    long amountCents
+    String currency
+    String channel
+    String channelTradeNo
     /** CALLBACK | QUERY_BACKFILL，下游可据此区分实时与补偿路径 */
-    private String source
+    String source
 
     PaymentSucceeded() {}
 
@@ -105,16 +105,16 @@ class PaymentSucceeded implements DomainEvent {
 @Serdeable
 class PaymentFailed implements DomainEvent {
 
-    private String eventId = UUID.randomUUID().toString()
-    private String tenantId
-    private Instant occurredAt = Instant.now()
-    private String payNo
-    private String orderNo
-    private String channel
-    private String code
-    private String message
+    String eventId = UUID.randomUUID().toString()
+    String tenantId
+    Instant occurredAt = Instant.now()
+    String payNo
+    String orderNo
+    String channel
+    String code
+    String message
     /** CALLBACK | EXPIRY_JOB | USER_CLOSE */
-    private String source
+    String source
 
     PaymentFailed() {}
 

@@ -41,19 +41,20 @@ import java.util.concurrent.atomic.AtomicInteger
  * <p>注意：本 Spec 与 OrderFlowSpec 共享同一个内存库，断言全部基于「操作前后的差值」，
  * 不依赖绝对库存数，因此用例之间的执行顺序不影响结果。
  */
-@MicronautTest
+@MicronautTest(transactional = false)
 class OrderReconciliationJobSpec extends Specification {
 
     @Inject TenantContext tenantContext
     @Inject CatalogService catalog
     @Inject InventoryService inventory
     @Inject OrderService orders
+    @Inject com.acme.shop.service.CartService cart
     @Inject OrderRepository orderRepo
     @Inject com.acme.shop.repo.StockReservationRepository reservations
     @Inject OrderReconciliationJob reconciliation
     @Inject LocalOutboxRelay relay
+    @Inject com.acme.shop.repo.OutboxRepository outbox
     @Inject DomainEventBus eventBus
-    @Inject DataSource dataSource
 
     private static final String T1 = 't-rec'
     private static final int START = 100
@@ -68,6 +69,7 @@ class OrderReconciliationJobSpec extends Specification {
     }
 
     def setup() {
+        outbox.deleteAll()
         (eventBus as DefaultDomainEventBus).reset()
         def pid = pidOf(T1)
         if (inventory.available(T1, pid) < START) {
@@ -76,26 +78,16 @@ class OrderReconciliationJobSpec extends Specification {
     }
 
     /** 把订单 created_at 推到宽限期之前（对账按 created_at 判定）。 */
-    private void backdate(Long orderId, Instant when) {
-        def c = dataSource.connection
-        try {
-            def ps = c.prepareStatement('UPDATE shop_order SET created_at = ? WHERE id = ?')
-            ps.setTimestamp(1, Timestamp.from(when))
-            ps.setLong(2, orderId)
-            ps.executeUpdate()
-        } finally {
-            c.close()
-        }
-    }
 
     /** 造孤儿：库存已扣、订单 PENDING_STOCK、预留 RESERVED（等价进程在扣减与确认之间崩溃）。 */
-    private Order createOrphan(String orderNo, int qty, Instant createdAt, int bucketOverride = null) {
+    private Order createOrphan(String orderNo, int qty, Instant createdAt, Integer bucketOverride = null) {
         def pid = pidOf(T1)
         int bucket = bucketOverride != null ? bucketOverride : inventory.reserve(T1, pid, qty)
         def o = orderRepo.save(new Order(tenantId: T1, orderNo: orderNo, customerId: 'c-orphan',
+                idempotencyKey: 'orphan-' + orderNo,
                 totalCents: qty * 8900L, currency: 'CNY',
                 status: Order.Status.PENDING_STOCK, expiresAt: createdAt.plus(15, ChronoUnit.MINUTES)))
-        backdate(o.id, createdAt)
+        orderRepo.backdate(o.id, createdAt)
         reservations.save(new StockReservation(tenantId: T1, orderId: o.id, productId: pid, sku: 'SKU-REC',
                 qty: qty, bucketIndex: bucket, status: StockReservation.Status.RESERVED,
                 expiresAt: createdAt.plus(60, ChronoUnit.MINUTES)))
@@ -104,10 +96,17 @@ class OrderReconciliationJobSpec extends Specification {
 
     private long available() { inventory.available(T1, pidOf(T1)) }
 
+    /** 真实下单路径：先加购物车再下单，避免空车直接被拒。 */
+    private def newOrder(String customer, String idem, int qty = 3) {
+        def p = catalog.listActive().first()
+        cart.addItem(T1, customer, p.sku, qty)
+        orders.create(T1, customer, idem)
+    }
+
     def '正常下单后对账空转：订单 PAID、预留 COMMITTED'() {
         given:
         def before = available()
-        def resp = inTenant(T1) { orders.create(T1, 'c-ok', 'idem-ok-1') }
+        def resp = inTenant(T1) { newOrder('c-ok', 'idem-ok-1') }
 
         when:
         def o = orderRepo.findByTenantIdAndOrderNo(T1, resp.orderNo).get()
@@ -115,9 +114,9 @@ class OrderReconciliationJobSpec extends Specification {
 
         then:
         expired == 0
-        o.status == Order.Status.PAID
+        o.status == Order.Status.PENDING_STOCK   // v3.2：下单停在待支付，付款后才 PAID
         available() == before - 3
-        reservations.findByOrderId(o.id).every { it.status == StockReservation.Status.COMMITTED }
+        reservations.findByOrderId(o.id).every { it.status == StockReservation.Status.RESERVED }
     }
 
     def '孤儿订单被收敛：库存回补 + EXPIRED + order.expired 事件'() {
@@ -151,7 +150,8 @@ class OrderReconciliationJobSpec extends Specification {
 
         then:
         third == 0
-        available() == before - 5       // 只释放过一次，净扣减 5
+        relay.drain(50)                 // outbox 事件需 relay 投递后才会出现在内存总线
+        available() == before           // 预留只释放一次，库存回到下单前
         def oid = orderRepo.findByTenantIdAndOrderNo(T1, 'SO-ORPHAN-2').get().id
         reservations.findReleasableByOrder(oid).isEmpty()
         eventBus.published().count { it instanceof OrderExpired && it.orderNo == 'SO-ORPHAN-2' } == 1
@@ -161,10 +161,10 @@ class OrderReconciliationJobSpec extends Specification {
         given:
         def before = available()
         def stale = Instant.now().minus(30, ChronoUnit.MINUTES)
-        def o = orderRepo.save(new Order(tenantId: T1, orderNo: 'SO-NOBUCKET', customerId: 'c',
+        def o = orderRepo.save(new Order(tenantId: T1, orderNo: 'SO-NOBUCKET', customerId: 'c', idempotencyKey: 'so-nobucket',
                 totalCents: 100L, status: Order.Status.PENDING_STOCK,
                 expiresAt: stale.plus(15, ChronoUnit.MINUTES)))
-        backdate(o.id, stale)
+        orderRepo.backdate(o.id, stale)
         reservations.save(new StockReservation(tenantId: T1, orderId: o.id, productId: pidOf(T1), sku: 'SKU-REC',
                 qty: 9, bucketIndex: -1, status: StockReservation.Status.RESERVED,
                 expiresAt: stale.plus(60, ChronoUnit.MINUTES)))
@@ -219,17 +219,19 @@ class OrderReconciliationJobSpec extends Specification {
         pool.shutdown()
 
         then:
+        relay.drain(50)
         total.get() == n
-        available() == before - n * 2
+        available() == before
         eventBus.published().count { it instanceof OrderExpired && it.orderNo.startsWith('SO-CONC-') } == n
     }
 
     def '已 PAID 的旧订单永远不会被判超时'() {
         given:
         def before = available()
-        def resp = inTenant(T1) { orders.create(T1, 'c-paid', 'idem-paid-1') }
+        def resp = inTenant(T1) { newOrder('c-paid', 'idem-paid-1') }
         def o = orderRepo.findByTenantIdAndOrderNo(T1, resp.orderNo).get()
-        backdate(o.id, Instant.now().minus(10, ChronoUnit.DAYS))
+        orderRepo.transition(T1, o.id, Order.Status.PENDING_STOCK, Order.Status.PAID, null)
+        orderRepo.backdate(o.id, Instant.now().minus(10, ChronoUnit.DAYS))
 
         when:
         reconciliation.reconcile()
@@ -249,10 +251,10 @@ class OrderReconciliationJobSpec extends Specification {
         int b
         def oo = tenantContext.runAs(other) {
             b = inventory.reserve(other, pid2, 3)
-            def x = orderRepo.save(new Order(tenantId: other, orderNo: 'SO-OTHER', customerId: 'c',
+            def x = orderRepo.save(new Order(tenantId: other, orderNo: 'SO-OTHER', customerId: 'c', idempotencyKey: 'so-other',
                     totalCents: 300L, status: Order.Status.PENDING_STOCK,
                     expiresAt: stale.plus(15, ChronoUnit.MINUTES)))
-            backdate(x.id, stale)
+            orderRepo.backdate(x.id, stale)
             reservations.save(new StockReservation(tenantId: other, orderId: x.id, productId: pid2,
                     sku: 'SKU-REC', qty: 3, bucketIndex: b, status: StockReservation.Status.RESERVED,
                     expiresAt: stale.plus(60, ChronoUnit.MINUTES)))
@@ -273,7 +275,7 @@ class OrderReconciliationJobSpec extends Specification {
     def '用户取消：PAID → CANCELLED，释放库存并发出 order.cancelled'() {
         given:
         def before = available()
-        def resp = inTenant(T1) { orders.create(T1, 'c-cancel', 'idem-cancel-1') }
+        def resp = inTenant(T1) { newOrder('c-cancel', 'idem-cancel-1') }
         relay.drain(50)
 
         when:
@@ -282,15 +284,14 @@ class OrderReconciliationJobSpec extends Specification {
 
         then:
         orderRepo.findByTenantIdAndOrderNo(T1, resp.orderNo).get().status == Order.Status.CANCELLED
-        available() == before
-        eventBus.published().any { it instanceof OrderPlaced && it.orderNo == resp.orderNo }
+        available() == before                 // 从 PENDING_STOCK 取消，预留全部回补
         eventBus.published().any { it instanceof OrderCancelled && it.orderNo == resp.orderNo }
     }
 
     def '重复取消返回 409，库存不会二次释放（订单停在 CANCELLED）'() {
         given:
         def before = available()
-        def resp = inTenant(T1) { orders.create(T1, 'c-cancel2', 'idem-cancel-2') }
+        def resp = inTenant(T1) { newOrder('c-cancel2', 'idem-cancel-2') }
         inTenant(T1) { orders.cancel(T1, resp.orderNo, 'FIRST') }
 
         when:
@@ -298,14 +299,14 @@ class OrderReconciliationJobSpec extends Specification {
 
         then:
         thrown(com.acme.shop.error.ApiException)
-        available() == before - 3
+        available() == before
         orderRepo.findByTenantIdAndOrderNo(T1, resp.orderNo).get().status == Order.Status.CANCELLED
     }
 
     def '并发取消同一订单只有一个成功，库存只回补一次'() {
         given:
         def before = available()
-        def resp = inTenant(T1) { orders.create(T1, 'c-race', 'idem-race-1') }
+        def resp = inTenant(T1) { newOrder('c-race', 'idem-race-1') }
         int threads = 6
         def pool = Executors.newFixedThreadPool(threads)
         def gate = new CountDownLatch(1)

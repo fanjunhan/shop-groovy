@@ -1,6 +1,7 @@
 package com.acme.shop.domain
 
 import groovy.transform.CompileStatic
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.data.annotation.GeneratedValue
 import io.micronaut.data.annotation.Id
 import io.micronaut.data.annotation.MappedEntity
@@ -46,7 +47,7 @@ class OutboxEvent {
     String eventType
 
     /** 已序列化的事件 JSON，投递时直接作为 EventBridge detail，避免二次序列化差异 */
-    @MappedProperty('payload')
+    @MappedProperty(value = 'payload', definition = 'VARCHAR(4000)')
     String payload
 
     @MappedProperty('status')
@@ -59,12 +60,15 @@ class OutboxEvent {
     Instant nextAttemptAt = Instant.now()
 
     @MappedProperty('claimed_by')
+    @Nullable
     String claimedBy
 
     @MappedProperty('claimed_at')
+    @Nullable
     Instant claimedAt
 
-    @MappedProperty('last_error')
+    @MappedProperty(value = 'last_error', definition = 'VARCHAR(600)')
+    @Nullable
     String lastError
 
     @MappedProperty('created_at')

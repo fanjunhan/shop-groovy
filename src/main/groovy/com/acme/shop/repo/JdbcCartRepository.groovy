@@ -3,6 +3,7 @@ package com.acme.shop.repo
 import com.acme.shop.domain.CartItem
 import groovy.transform.CompileStatic
 import io.micronaut.context.annotation.Requires
+import io.micronaut.data.connection.annotation.Connectable
 import jakarta.inject.Singleton
 
 import javax.sql.DataSource
@@ -14,6 +15,7 @@ import java.sql.Connection
  */
 @CompileStatic
 @Singleton
+@Connectable
 @Requires(beans = DataSource)
 class JdbcCartRepository implements CartRepository {
 

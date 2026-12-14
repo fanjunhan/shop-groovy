@@ -2,6 +2,7 @@ package com.acme.shop.payment
 
 import com.acme.shop.error.ApiException
 import groovy.transform.CompileStatic
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.data.annotation.GeneratedValue
 import io.micronaut.data.annotation.Id
 import io.micronaut.data.annotation.MappedEntity
@@ -64,6 +65,7 @@ class Payment {
 
     /** 渠道侧交易号，回调时回填，唯一（部分索引：仅非空） */
     @MappedProperty('channel_trade_no')
+    @Nullable
     String channelTradeNo
 
     @MappedProperty('status')
@@ -78,19 +80,24 @@ class Payment {
 
     /** 支付截止时间，与订单支付期限一致；过期由 PaymentExpiryJob 关单 */
     @MappedProperty('expires_at')
+    @Nullable
     Instant expiresAt
 
     @MappedProperty('paid_at')
+    @Nullable
     Instant paidAt
 
     @MappedProperty('failure_code')
+    @Nullable
     String failureCode
 
     @MappedProperty('failure_message')
+    @Nullable
     String failureMessage
 
     /** 业务幂等键（下单 idem key + 渠道），保证同渠道重复发起拿到同一支付单 */
     @MappedProperty('idempotency_key')
+    @Nullable
     String idempotencyKey
 
     @MappedProperty('created_at')

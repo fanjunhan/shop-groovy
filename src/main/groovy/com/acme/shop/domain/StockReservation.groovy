@@ -1,6 +1,7 @@
 package com.acme.shop.domain
 
 import groovy.transform.CompileStatic
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.data.annotation.GeneratedValue
 import io.micronaut.data.annotation.Id
 import io.micronaut.data.annotation.MappedEntity
@@ -42,6 +43,7 @@ class StockReservation {
     Long productId
 
     @MappedProperty('sku')
+    @Nullable
     String sku
 
     @MappedProperty('qty')

@@ -36,10 +36,13 @@ class IdempotencyService {
 
     /** 一个后端实现：DynamoDB（生产，跨实例抢占）或关系库（本地/测试/无 AWS 环境）。 */
     interface Store {
-        /** @return true 表示本次调用抢占成功 */
-        boolean tryAcquire(String pk, String requestHash, long leaseUntil, long expiresAt)
+        /** @return true 表示本次调用抢占成功；owner 由调用方生成并落库，便于后续 CAS */
+        boolean tryAcquire(String pk, String requestHash, String owner, long leaseUntil, long expiresAt)
 
         @Nullable IdemRecord load(String pk)
+
+        /** 租约过期接管：仅当旧 owner 仍持有时，把 owner 换成新 owner 并续租 */
+        boolean takeoverIfOwner(String pk, String oldOwner, String newOwner, long leaseUntil)
 
         /** 仅当 owner 仍持有租约时才改写，返回是否成功 */
         boolean completeIfOwner(String pk, String owner, String status, @Nullable String responseJson, @Nullable Integer responseStatus)
@@ -109,7 +112,7 @@ class IdempotencyService {
         def now = Instant.now().epochSecond
         def owner = UUID.randomUUID().toString()
 
-        if (store.tryAcquire(pk, requestHash, now + LEASE_SECONDS, now + TTL_SECONDS)) {
+        if (store.tryAcquire(pk, requestHash, owner, now + LEASE_SECONDS, now + TTL_SECONDS)) {
             metrics.idempotency('ACQUIRED')
             log.debug('idempotency acquired pk={}', pk)
             return Claim.acquired(owner)
@@ -123,9 +126,10 @@ class IdempotencyService {
         def cur = store.load(pk)
         if (cur == null) {
             // TTL 刚好清理掉的窄窗口：重试一次抢占，失败就按进行中处理
-            if (store.tryAcquire(pk, hash, now + LEASE_SECONDS, now + TTL_SECONDS)) {
+            def retryOwner = UUID.randomUUID().toString()
+            if (store.tryAcquire(pk, hash, retryOwner, now + LEASE_SECONDS, now + TTL_SECONDS)) {
                 metrics.idempotency('ACQUIRED')
-                return Claim.acquired(UUID.randomUUID().toString())
+                return Claim.acquired(retryOwner)
             }
             return Claim.inProgress()
         }
@@ -145,11 +149,13 @@ class IdempotencyService {
     }
 
     private Claim takeOver(IdemRecord stale, long now) {
-        // 用 stale.ownerToken 作为 CAS 条件：只有仍持有旧租约的记录才会被改写
-        def ok = store.completeIfOwner(stale.pk, stale.ownerToken, 'IN_PROGRESS', null, null)
-        if (!ok) return null
+        // 用 stale.ownerToken 作为 CAS 条件：只有仍持有旧租约的记录才会被接管
+        def newOwner = UUID.randomUUID().toString()
+        if (!store.takeoverIfOwner(stale.pk, stale.ownerToken, newOwner, now + LEASE_SECONDS)) {
+            return null
+        }
         log.warn('idempotency lease expired, taken over pk={}', stale.pk)
-        Claim.acquired(UUID.randomUUID().toString())
+        Claim.acquired(newOwner)
     }
 
     /** 完结：只有抢占者本人能写，防止被接管的旧执行者覆盖新结果。 */

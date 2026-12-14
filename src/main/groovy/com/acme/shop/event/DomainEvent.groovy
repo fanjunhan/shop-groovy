@@ -22,21 +22,26 @@ interface DomainEvent {
 @Serdeable
 class OrderPlaced implements DomainEvent {
 
-    private String eventId = UUID.randomUUID().toString()
-    private String tenantId
-    private Instant occurredAt = Instant.now()
-    private String orderNo
-    private String customerId
-    private long totalCents
-    private String currency = 'CNY'
+    String eventId = UUID.randomUUID().toString()
+    String tenantId
+    Instant occurredAt = Instant.now()
+    String orderNo
+    String customerId
+    long totalCents
+    String currency = 'CNY'
 
     OrderPlaced() {}
 
     OrderPlaced(String tenantId, String orderNo, String customerId, long totalCents) {
+        this(tenantId, orderNo, customerId, totalCents, 'CNY')
+    }
+
+    OrderPlaced(String tenantId, String orderNo, String customerId, long totalCents, String currency) {
         this.tenantId = tenantId
         this.orderNo = orderNo
         this.customerId = customerId
         this.totalCents = totalCents
+        this.currency = currency
     }
 
     @Override String type() { 'order.placed' }

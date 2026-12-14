@@ -44,6 +44,11 @@ class LocalOutboxRelay {
         this.metrics = metrics
     }
 
+    /** 僵尸回收：认领超时未完成的事件归还 PENDING，返回回收条数。 */
+    int reclaimZombies() {
+        outbox.reclaimZombies(Instant.now().minusSeconds(120))
+    }
+
     /** 与生产 relay 同语义：认领一条就投一条，返回本次投递条数。 */
     int drain(int limit = 100) {
         int sent = 0

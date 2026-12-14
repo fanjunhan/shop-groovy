@@ -21,6 +21,7 @@ import org.slf4j.LoggerFactory
 
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.concurrent.ThreadLocalRandom
 
 /**
  * 下单链路（v3.2：订单与支付解耦）。
@@ -110,6 +111,7 @@ class OrderService {
             // 回放：直接返回首次结果，不再碰库存
             def body = claim.replayBody ? decode(claim.replayBody) : null
             log.info('idempotent replay tenant={} status={}', tenantId, claim.replayStatus)
+            if (body) body.idempotentReplay = true
             return body ?: new CreateOrderResponse(orderNo: 'REPLAY', status: 'REPLAY',
                     totalCents: 0L, currency: CURRENCY, idempotentReplay: true)
         }
@@ -182,6 +184,7 @@ class OrderService {
             }
 
             order.totalCents = total
+            orders.update(order)   // 金额必须落库：重试支付/对账都从订单快照取金额
             for (oi in orderItems) {
                 oi.order = order
                 items.save(oi)
@@ -304,7 +307,7 @@ class OrderService {
     }
 
     private static String generateOrderNo() {
-        "SO${Instant.now().getEpochSecond()}${ThreadLocalRandom().nextInt(1000, 9999)}"
+        "SO${Instant.now().getEpochSecond()}${ThreadLocalRandom.current().nextInt(1000, 9999)}"
     }
 
     static long parseMinutes(String v) {

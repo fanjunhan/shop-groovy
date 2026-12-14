@@ -8,8 +8,6 @@ import com.acme.shop.tenancy.TenantContext
 import groovy.transform.CompileStatic
 import io.micronaut.http.HttpResponse
 import io.micronaut.http.annotation.*
-import io.micronaut.scheduling.TaskExecutors
-import io.micronaut.scheduling.annotation.ExecuteOn
 import io.micronaut.security.annotation.Secured
 import io.micronaut.security.rules.SecurityRule
 import io.micronaut.validation.Validated
@@ -38,7 +36,6 @@ import org.slf4j.LoggerFactory
 @Validated
 @Secured(SecurityRule.IS_ANONYMOUS)
 @Controller('/admin/outbox')
-@ExecuteOn(TaskExecutors.IO)
 class AdminOutboxController {
 
     private static final log = LoggerFactory.getLogger(AdminOutboxController)

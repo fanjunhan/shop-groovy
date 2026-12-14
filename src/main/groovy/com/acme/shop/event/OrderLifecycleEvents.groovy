@@ -12,12 +12,12 @@ import java.time.Instant
 @Serdeable
 class OrderCancelled implements DomainEvent {
 
-    private String eventId = UUID.randomUUID().toString()
-    private String tenantId
-    private Instant occurredAt = Instant.now()
-    private String orderNo
-    private String customerId
-    private String reason
+    String eventId = UUID.randomUUID().toString()
+    String tenantId
+    Instant occurredAt = Instant.now()
+    String orderNo
+    String customerId
+    String reason
 
     OrderCancelled() {}
 
@@ -46,12 +46,12 @@ class OrderCancelled implements DomainEvent {
 @Serdeable
 class OrderExpired implements DomainEvent {
 
-    private String eventId = UUID.randomUUID().toString()
-    private String tenantId
-    private Instant occurredAt = Instant.now()
-    private String orderNo
-    private String customerId
-    private long totalCents
+    String eventId = UUID.randomUUID().toString()
+    String tenantId
+    Instant occurredAt = Instant.now()
+    String orderNo
+    String customerId
+    long totalCents
 
     OrderExpired() {}
 

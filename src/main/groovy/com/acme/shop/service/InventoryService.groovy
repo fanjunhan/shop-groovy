@@ -22,14 +22,17 @@ class InventoryService {
 
     private static final int MAX_BUCKET_RETRIES = 3
     private final InventoryRepository repo
+    private final com.acme.shop.tenancy.TenantContext tenantContext
     private final int buckets
     private final boolean oversellProtection
     private final log = LoggerFactory.getLogger(InventoryService)
 
     InventoryService(InventoryRepository repo,
+                     com.acme.shop.tenancy.TenantContext tenantContext,
                      @Property(name = 'shop.inventory.buckets', defaultValue = '10') int buckets,
                      @Property(name = 'shop.inventory.oversell-protection', defaultValue = 'true') boolean oversellProtection) {
         this.repo = repo
+        this.tenantContext = tenantContext
         this.buckets = Math.max(1, buckets)
         this.oversellProtection = oversellProtection
     }
@@ -46,6 +49,11 @@ class InventoryService {
 
     int available(String tenantId, Long productId) {
         return repo.sumAvailable(tenantId, productId)
+    }
+
+    /** 便捷重载：tenant 从当前请求/测试上下文取。 */
+    int available(Long productId) {
+        return available(tenantContext.require(), productId)
     }
 
     /** 扣减成功返回命中的桶号；失败抛 409。 */

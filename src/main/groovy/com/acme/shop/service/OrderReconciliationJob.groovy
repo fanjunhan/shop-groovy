@@ -60,7 +60,10 @@ class OrderReconciliationJob {
         this.dryRun = Boolean.TRUE.equals(dryRun)
     }
 
+    /** 定时器入口：单独包装，避免 @Scheduled 代理吞掉 reconcile() 的返回值。 */
     @Scheduled(fixedDelay = '${shop.reconciliation.interval:60s}', initialDelay = '30s')
+    void run() { reconcile() }
+
     int reconcile() {
         def deadline = Instant.now().minusSeconds(graceMinutes * 60L)
         def stale = orders.findStalePendingOrders(deadline, batchSize)

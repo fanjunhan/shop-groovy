@@ -2,7 +2,10 @@ package com.acme.shop.tenancy
 
 import com.acme.shop.error.ErrorBody
 import groovy.transform.CompileStatic
+import io.micronaut.core.async.propagation.ReactivePropagation
 import io.micronaut.core.async.publisher.Publishers
+import io.micronaut.core.propagation.PropagatedContext
+import io.micronaut.core.propagation.ThreadPropagatedContextElement
 import io.micronaut.http.HttpRequest
 import io.micronaut.http.HttpResponse
 import io.micronaut.http.MutableHttpResponse
@@ -11,6 +14,7 @@ import io.micronaut.http.filter.HttpServerFilter
 import io.micronaut.http.filter.ServerFilterChain
 import jakarta.inject.Inject
 import org.reactivestreams.Publisher
+import reactor.core.publisher.Flux
 import org.slf4j.MDC
 
 import java.util.concurrent.ConcurrentHashMap
@@ -23,7 +27,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * 3) 租户级并发限流，防 Noisy Neighbor 打穿共享 Aurora
  */
 @CompileStatic
-@Filter('/api/**')
+@Filter(['/api/**', '/admin/**'])
 class TenantFilter implements HttpServerFilter {
 
     private static final String HEADER = 'X-Tenant-Id'
@@ -58,17 +62,41 @@ class TenantFilter implements HttpServerFilter {
         MDC.put('traceId', traceId)
         tenantContext.set(tenant)
 
-        try {
-            Publisher<MutableHttpResponse<?>> upstream = chain.proceed(request)
-            return Publishers.map(upstream) { MutableHttpResponse<?> resp ->
-                resp.header('X-Trace-Id', traceId).header(HEADER, tenant)
-            }
-        } finally {
-            // 注意：响应式链是异步的，这里清 ThreadLocal 会让下游取不到。
-            // 真实实现应在 onComplete/onError 回调里清。此处演示同步场景。
-            tenantContext.clear()
-            MDC.clear()
-            counter.decrementAndGet()
+        // 租户上下文用 PropagatedContext 跨线程传递：控制器可能带 @ExecuteOn(IO)，
+        // 不在过滤器所在线程执行，单靠 ThreadLocal 会丢。
+        def ctx = PropagatedContext.getOrEmpty().plus(new TenantPropagation(tenantContext, tenant))
+        Publisher<MutableHttpResponse<?>> upstream = chain.proceed(request)
+        return Flux.from(ReactivePropagation.propagate(ctx, upstream))
+                .map { MutableHttpResponse<?> resp ->
+                    resp.header('X-Trace-Id', traceId).header(HEADER, tenant)
+                }
+                .doFinally {
+                    tenantContext.clear()
+                    MDC.clear()
+                    counter.decrementAndGet()
+                }
+    }
+
+    /** 在线程切换时把租户写回 ThreadLocal，并在退出时恢复原值。 */
+    private static class TenantPropagation implements ThreadPropagatedContextElement<String> {
+        private final TenantContext tenantContext
+        private final String tenant
+
+        TenantPropagation(TenantContext tenantContext, String tenant) {
+            this.tenantContext = tenantContext
+            this.tenant = tenant
+        }
+
+        @Override
+        String updateThreadContext() {
+            String prev = tenantContext.get()
+            tenantContext.set(tenant)
+            prev
+        }
+
+        @Override
+        void restoreThreadContext(String prev) {
+            if (prev) tenantContext.set(prev) else tenantContext.clear()
         }
     }
 }

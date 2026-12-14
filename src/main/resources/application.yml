@@ -46,13 +46,11 @@ datasources:
     maximum-pool-size: ${DB_POOL_MAX:20}
     minimum-idle: ${DB_POOL_MIN:2}
     connection-timeout: 3000
-    # 生产：Aurora Serverless v2 + RDS Proxy，走 IAM 认证
-    # url: jdbc:postgresql://shop-proxy.proxy-xxxx.rds.amazonaws.com:5432/shop
-
-jpa:
-  default:
+    # Micronaut Data JDBC 从 datasources 读取建表配置（不是 jpa.default）
     schema-generate: ${SCHEMA_GENERATE:create-drop}   # 生产用 none + Flyway
     dialect: ${DB_DIALECT:H2}
+    # 生产：Aurora Serverless v2 + RDS Proxy，走 IAM 认证
+    # url: jdbc:postgresql://shop-proxy.proxy-xxxx.rds.amazonaws.com:5432/shop
 
 shop:
   inventory:

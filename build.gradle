@@ -11,6 +11,10 @@ micronaut {
 group = 'com.acme.shop'
 version = '0.4.0'
 
+application {
+    mainClass = 'com.acme.shop.Application'
+}
+
 java {
     sourceCompatibility = JavaVersion.VERSION_25
     targetCompatibility = JavaVersion.VERSION_25
@@ -27,8 +31,12 @@ configurations {
 }
 
 dependencies {
-    // ---- Groovy 5 编译器 ----
+    // ---- Groovy 5 编译器 + Micronaut Groovy AST 变换 ----
+    // AST 变换必须从 groovyClasspath 加载，否则 Groovy 源码不会生成 $BeanDefinition，
+    // 应用与 @MicronautTest 都没有任何 bean。
+    groovyCompiler platform('io.micronaut.platform:micronaut-platform:5.2.0')
     groovyCompiler 'org.apache.groovy:groovy-all:5.1.4'
+    groovyCompiler 'io.micronaut:micronaut-inject-groovy'
 
     // ---- BOM 收敛 ----
     implementation platform('io.micronaut.platform:micronaut-platform:5.2.0')
@@ -38,6 +46,8 @@ dependencies {
     implementation platform("io.micronaut.security:micronaut-security-bom")
 
     // ---- 核心依赖 ----
+    // Groovy 源码的注解处理由 AST 变换完成，必须出现在 compileClasspath 上
+    compileOnly 'io.micronaut:micronaut-inject-groovy'
     implementation 'io.micronaut.groovy:micronaut-runtime-groovy'
     implementation 'io.micronaut:micronaut-http-server-netty'
     implementation 'io.micronaut:micronaut-http-client'
@@ -81,9 +91,8 @@ dependencies {
     testAnnotationProcessor 'io.micronaut.serde:micronaut-serde-processor'
     testAnnotationProcessor 'io.micronaut.data:micronaut-data-processor'
 
-    // GroovyCompile 可能不走 annotationProcessor scope，
-    // 直接加到 testCompileOnly 确保 Groovy 编译器能看到 annotation processor
-    testCompileOnly 'io.micronaut:micronaut-inject-java'
+    // GroovyCompile 不走 annotationProcessor scope，AST 变换需在 compileClasspath 上
+    testCompileOnly 'io.micronaut:micronaut-inject-groovy'
 
     testImplementation 'io.micronaut.test:micronaut-test-spock'
     testImplementation 'org.spockframework:spock-core:2.4-M1-groovy-5.1'
@@ -149,9 +158,16 @@ tasks.withType(GroovyCompile).configureEach {
 tasks.named('compileGroovy') { dependsOn patchGroovySources }
 tasks.named('compileTestGroovy') { dependsOn patchTestGroovySources, compileGroovy }
 
+// AWS SDK 的 region provider chain 只读 aws.region / AWS_REGION，不读 Micronaut 配置。
+// CloudWatchLoggingClient 是无条件 @Context bean，本地无 AWS 环境时给个占位 region 即可构造。
+def localAwsRegion = System.getProperty('aws.region') ?: System.getenv('AWS_REGION') ?: 'cn-north-1'
 tasks.withType(Test).configureEach {
     useJUnitPlatform()
+    systemProperty 'aws.region', localAwsRegion
     testLogging { events 'failed', 'passed', 'skipped'; exceptionFormat = 'full' }
+}
+tasks.matching { it.name == 'run' }.configureEach {
+    systemProperty 'aws.region', localAwsRegion
 }
 
 tasks.withType(JavaCompile).configureEach {

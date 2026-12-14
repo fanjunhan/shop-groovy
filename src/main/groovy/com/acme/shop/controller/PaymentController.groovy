@@ -94,7 +94,9 @@ class PaymentController {
             return HttpResponse.badRequest(CallbackAck.fail('TENANT_UNRESOLVED'))
         }
 
-        def outcome = tenantContext.runAs(tenant) { payments.onCallback(tenant, cb) }
+        // 闭包内用局部变量别名：动态 Groovy 下闭包解析 private 字段会误调用同名 get() 路由方法
+        def service = payments
+        def outcome = tenantContext.runAs(tenant) { service.onCallback(tenant, cb) }
         // 渠道通常要求固定报文；这里统一 200 + code，避免渠道无限重投已确认的通知
         HttpResponse.ok(mapAck(outcome))
     }

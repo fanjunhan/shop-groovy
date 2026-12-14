@@ -1,6 +1,7 @@
 package com.acme.shop.payment
 
 import groovy.transform.CompileStatic
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.data.annotation.GeneratedValue
 import io.micronaut.data.annotation.Id
 import io.micronaut.data.annotation.MappedEntity
@@ -71,14 +72,17 @@ class PaymentLedger {
     String channel
 
     @MappedProperty('channel_trade_no')
+    @Nullable
     String channelTradeNo
 
     /** 触发来源：CALLBACK / QUERY_BACKFILL / EXPIRY_JOB / USER / RECONCILE */
     @MappedProperty('source')
+    @Nullable
     String source
 
     /** 渠道原始报文，截断后落库，排障与举证用 */
-    @MappedProperty('raw_payload')
+    @MappedProperty(value = 'raw_payload', definition = 'VARCHAR(2000)')
+    @Nullable
     String rawPayload
 
     @MappedProperty('occurred_at')

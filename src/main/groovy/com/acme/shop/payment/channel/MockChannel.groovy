@@ -25,6 +25,9 @@ class MockChannel implements PaymentChannel {
 
     /** outTradeNo -> 渠道交易号 */
     private final Map<String, String> trades = new ConcurrentHashMap<>()
+    /** 已被外部标记为收款成功的 outTradeNo（查单兜底用） */
+    private final Set<String> paidExternally = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private final Map<String, Long> paidAmounts = new ConcurrentHashMap<>()
 
     @Override String name() { 'MOCK' }
 
@@ -47,7 +50,9 @@ class MockChannel implements PaymentChannel {
     ChannelQueryResult query(String outTradeNo) {
         def t = trades.get(outTradeNo)
         if (t == null) return new ChannelQueryResult(outTradeNo: outTradeNo, status: 'NOT_FOUND')
-        new ChannelQueryResult(outTradeNo: outTradeNo, channelTradeNo: t, status: 'PENDING')
+        new ChannelQueryResult(outTradeNo: outTradeNo, channelTradeNo: t,
+                status: paidExternally.contains(outTradeNo) ? 'PAID' : 'PENDING',
+                paidAmountCents: paidAmounts.get(outTradeNo))
     }
 
     @Override
@@ -87,6 +92,8 @@ class MockChannel implements PaymentChannel {
      */
     void markPaidExternally(String outTradeNo, long amountCents) {
         trades.putIfAbsent(outTradeNo, 'MOCK-T' + DigestUtils.sha256Hex("${outTradeNo}|${amountCents}"))
+        paidExternally.add(outTradeNo)
+        paidAmounts.put(outTradeNo, amountCents)
     }
 
     /** 测试辅助：生成「渠道明确失败」的回调报文。 */

@@ -52,12 +52,12 @@ class IdempotencyDynamoStore implements Store {
     }
 
     @Override
-    boolean tryAcquire(String pk, String requestHash, long leaseUntil, long expiresAt) {
+    boolean tryAcquire(String pk, String requestHash, String owner, long leaseUntil, long expiresAt) {
         def entity = new IdempotencyEntity(
                 pk: pk,
                 status: 'IN_PROGRESS',
                 requestHash: requestHash,
-                ownerToken: UUID.randomUUID().toString(),
+                ownerToken: owner,
                 leaseUntil: leaseUntil,
                 expireAt: expiresAt)
         try {
@@ -65,6 +65,24 @@ class IdempotencyDynamoStore implements Store {
                     .item(entity)
                     .conditionExpression(Expression.builder()
                             .expression('attribute_not_exists(pk)')
+                            .build())
+                    .build())
+            return true
+        } catch (ConditionalCheckFailedException ignored) {
+            return false
+        }
+    }
+
+    @Override
+    boolean takeoverIfOwner(String pk, String oldOwner, String newOwner, long leaseUntil) {
+        def e = new IdempotencyEntity(pk: pk, status: 'IN_PROGRESS', ownerToken: newOwner, leaseUntil: leaseUntil)
+        try {
+            table.updateItem(UpdateItemEnhancedRequest.builder(IdempotencyEntity)
+                    .item(e).ignoreNulls(true)
+                    .conditionExpression(Expression.builder()
+                            .expression('#o = :owner')
+                            .putExpressionName('#o', 'ownerToken')
+                            .putExpressionValue(':owner', AttributeValue.builder().s(oldOwner).build())
                             .build())
                     .build())
             return true

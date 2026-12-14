@@ -2,6 +2,7 @@ package com.acme.shop.domain
 
 import com.acme.shop.error.ApiException
 import groovy.transform.CompileStatic
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.data.annotation.*
 import io.micronaut.serde.annotation.Serdeable
 
@@ -68,15 +69,18 @@ class Order {
 
     /** 幂等租约持有者，仅用于排查，不参与业务判断 */
     @MappedProperty('idem_owner')
+    @Nullable
     String idemOwner
 
     @MappedProperty('cancel_reason')
+    @Nullable
     String cancelReason
 
     @MappedProperty('created_at')
     Instant createdAt = Instant.now()
 
     @MappedProperty('expires_at')
+    @Nullable
     Instant expiresAt
 
     @MappedProperty('version')
