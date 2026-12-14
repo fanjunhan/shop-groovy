@@ -19,6 +19,7 @@ import com.acme.shop.service.outbox.OutboxAppender
 import com.acme.shop.tenancy.TenantContext
 import groovy.transform.CompileStatic
 import io.micrometer.core.annotation.Timed
+import io.micronaut.transaction.TransactionOperations
 import jakarta.inject.Singleton
 import jakarta.transaction.Transactional
 import org.slf4j.LoggerFactory
@@ -61,6 +62,7 @@ class PaymentService {
     private final OutboxAppender outbox
     private final StockReservationSupport stockReservations
     private final TenantContext tenantContext
+    private final TransactionOperations transactionOperations
     private final int rawPayloadMax
 
     PaymentService(PaymentRepository payments,
@@ -72,6 +74,7 @@ class PaymentService {
                    OutboxAppender outbox,
                    StockReservationSupport stockReservations,
                    TenantContext tenantContext,
+                   TransactionOperations transactionOperations,
                    @io.micronaut.core.annotation.Nullable @io.micronaut.context.annotation.Property(name = 'shop.payment.raw-payload-max', defaultValue = '2000') int rawPayloadMax) {
         this.payments = payments
         this.ledger = ledger
@@ -82,6 +85,7 @@ class PaymentService {
         this.outbox = outbox
         this.stockReservations = stockReservations
         this.tenantContext = tenantContext
+        this.transactionOperations = transactionOperations
         this.rawPayloadMax = rawPayloadMax
     }
 
@@ -273,32 +277,51 @@ class PaymentService {
 
     // ==================== 4. 关单与重试 ====================
 
-    /** 关单：订单取消/过期时调用。幂等，已终态直接返回 false。 */
-    @Transactional(rollbackOn = Throwable)
+    /** 关单：订单取消/过期时调用。
+     *  设计：DB 写入（markTerminal + outbox + ledger）在 TransactionTemplate 内快速提交，
+     *  渠道 close 在事务外调用，避免渠道 API 抖动拖长事务占连接池。
+     *  已终态直接返回 false（幂等）。 */
+    @Timed('payment.close')
     boolean close(String tenantId, String payNo, String reason) {
         def p = payments.findByTenantIdAndPayNo(tenantId, payNo).orElse(null)
         if (p == null) return false
-        int n = payments.markTerminal(tenantId, p.id, Payment.Status.CLOSED, 'CLOSED', reason ?: 'USER_CLOSE', Instant.now())
-        if (n != 1) return false
+
+        String channelToClose = null
+        String finalReason = reason ?: 'USER_CLOSE'
+
+        // ---- 事务内：DB 写入（极快，微秒级） ----
+        boolean settled = transactionOperations.execute { status ->
+            int n = payments.markTerminal(tenantId, p.id, Payment.Status.CLOSED, 'CLOSED', finalReason, Instant.now())
+            if (n != 1) return false
+            outbox.append('PAYMENT', p.id, new PaymentFailed(tenantId, p.payNo, p.orderNo, p.channel,
+                    'CLOSED', finalReason, SRC_EXPIRY))
+            ledger.save(new PaymentLedger(tenantId, p.id, p.payNo, p.orderNo, PaymentLedger.Action.CLOSED,
+                    0L, p.currency, p.channel, p.channelTradeNo, SRC_EXPIRY, finalReason))
+            channelToClose = p.channel
+            true
+        }
+        if (!settled) return false
+
+        // ---- 事务外：渠道关单（可能慢，不占连接池） ----
         try {
-            router.route(p.channel).close(p.payNo)
+            router.route(channelToClose).close(p.payNo)
         } catch (Exception e) {
             // 渠道关单失败不阻断：本地已终态，渠道侧残留预占由渠道自身超时清理
             log.warn('channel close failed payNo={}: {}', p.payNo, e.message)
         }
-        outbox.append('PAYMENT', p.id, new PaymentFailed(tenantId, p.payNo, p.orderNo, p.channel,
-                'CLOSED', reason ?: 'USER_CLOSE', SRC_EXPIRY))
-        ledger.save(new PaymentLedger(tenantId, p.id, p.payNo, p.orderNo, PaymentLedger.Action.CLOSED,
-                0L, p.currency, p.channel, p.channelTradeNo, SRC_EXPIRY, reason))
-        log.info('payment closed tenant={} payNo={} reason={}', tenantId, payNo, reason)
+
+        log.info('payment closed tenant={} payNo={} reason={}', tenantId, payNo, finalReason)
         true
     }
 
     /**
      * 失败后重试：把旧支付单关掉，为同一订单新建一张（可换渠道）。
      * 订单必须仍在 PENDING_STOCK 且未过期，否则拒绝 —— 不允许给已取消的订单付款。
+     *
+     * 设计：旧单 CLOSED + 新单 INSERT + outbox + ledger 在一个 TransactionTemplate 内，
+     * 渠道 close 旧单在事务外（避免渠道抖动拖长事务）。
      */
-    @Transactional(rollbackOn = Throwable)
+    @Timed('payment.retry')
     Payment retry(String tenantId, String payNo, String newChannel) {
         def old = require(tenantId, payNo)
         def order = orders.findByTenantIdAndId(tenantId, old.orderId).orElseThrow {
@@ -314,11 +337,23 @@ class PaymentService {
             // 旧单已终态，直接复用它对应的订单建新单
             return newPaymentFor(tenantId, order, newChannel ?: old.channel)
         }
-        payments.markTerminal(tenantId, old.id, Payment.Status.CLOSED, 'RETRY', '用户重试换新支付单', Instant.now())
-        ledger.save(new PaymentLedger(tenantId, old.id, old.payNo, old.orderNo, PaymentLedger.Action.CLOSED,
-                0L, old.currency, old.channel, old.channelTradeNo, 'RETRY', "superseded by retry"))
-        router.route(old.channel).close(old.payNo)
-        newPaymentFor(tenantId, order, newChannel ?: old.channel)
+
+        String channelToClose = old.channel
+        Payment result = transactionOperations.execute { status ->
+            payments.markTerminal(tenantId, old.id, Payment.Status.CLOSED, 'RETRY', '用户重试换新支付单', Instant.now())
+            ledger.save(new PaymentLedger(tenantId, old.id, old.payNo, old.orderNo, PaymentLedger.Action.CLOSED,
+                    0L, old.currency, old.channel, old.channelTradeNo, 'RETRY', "superseded by retry"))
+            newPaymentFor(tenantId, order, newChannel ?: old.channel)
+        }
+
+        // ---- 事务外：渠道关旧单 ----
+        try {
+            router.route(channelToClose).close(old.payNo)
+        } catch (Exception e) {
+            log.warn('channel close on retry payNo={}: {}', old.payNo, e.message)
+        }
+
+        result
     }
 
     /** 为订单新建一张支付单（重试路径专用，绕过「已有 PENDING 就复用」之外的校验）。 */

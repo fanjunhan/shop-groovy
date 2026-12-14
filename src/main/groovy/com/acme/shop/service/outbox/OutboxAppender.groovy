@@ -54,10 +54,14 @@ class OutboxAppender {
         events.collect { append(aggregateType, aggregateId, it) }
     }
 
-    /** 测试/运维辅助：读取某聚合的全部事件，断言事件顺序与类型。 */
-    List<OutboxEvent> listByAggregate(@Nullable String tenantId, String aggregateId) {
-        outbox.findAll().findAll {
-            it.aggregateId == aggregateId && (tenantId == null || it.tenantId == tenantId)
-        }.sort { it.id }
+    /** 测试/运维辅助：读取某聚合的全部事件，断言事件顺序与类型。
+     *  走 Repository 索引查询，不再全表 findAll + 闭包过滤。
+     *
+     *  @param tenantId      租户隔离（null 则不按租户过滤）
+     *  @param aggregateType 聚合根类型，如 ORDER / PAYMENT
+     *  @param aggregateId   聚合根 ID（字符串）
+     */
+    List<OutboxEvent> listByAggregate(@Nullable String tenantId, String aggregateType, String aggregateId) {
+        outbox.findByAggregateTypeAndAggregateIdOrderByIdAsc(aggregateType, aggregateId, tenantId)
     }
 }

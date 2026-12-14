@@ -6,7 +6,8 @@ import io.micronaut.http.HttpStatus
 /** 业务异常基类：带 HTTP 状态与机器可读错误码，不泄漏堆栈给调用方。 */
 @CompileStatic
 sealed class ApiException extends RuntimeException permits
-        ApiException.NotFound, ApiException.Conflict, ApiException.BadRequest, ApiException.PaymentRequired {
+        ApiException.NotFound, ApiException.Conflict, ApiException.BadRequest, ApiException.PaymentRequired,
+        ApiException.Unauthorized, ApiException.Forbidden, ApiException.InternalServerError {
 
     final HttpStatus status
     final String code
@@ -31,5 +32,20 @@ sealed class ApiException extends RuntimeException permits
 
     static final class PaymentRequired extends ApiException {
         PaymentRequired(String m, String c = 'PAYMENT_REQUIRED') { super(m, HttpStatus.PAYMENT_REQUIRED, c) }
+    }
+
+    /** 401 未认证：缺 token / token 无效。 */
+    static final class Unauthorized extends ApiException {
+        Unauthorized(String m, String c = 'UNAUTHORIZED') { super(m, HttpStatus.UNAUTHORIZED, c) }
+    }
+
+    /** 403 无权限：已认证但无权访问该资源（非本人租户 / 角色不够）。 */
+    static final class Forbidden extends ApiException {
+        Forbidden(String m, String c = 'FORBIDDEN') { super(m, HttpStatus.FORBIDDEN, c) }
+    }
+
+    /** 500 内部错误：通常是不可恢复的基础设施失败。 */
+    static final class InternalServerError extends ApiException {
+        InternalServerError(String m, String c = 'INTERNAL_ERROR') { super(m, HttpStatus.INTERNAL_SERVER_ERROR, c) }
     }
 }

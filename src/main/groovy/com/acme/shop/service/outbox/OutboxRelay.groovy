@@ -11,6 +11,7 @@ import io.micronaut.context.annotation.Requires
 import io.micronaut.core.annotation.Nullable
 import io.micronaut.scheduling.annotation.Scheduled
 import jakarta.inject.Singleton
+import jakarta.transaction.Transactional
 import org.slf4j.LoggerFactory
 import software.amazon.awssdk.services.eventbridge.EventBridgeClient
 import software.amazon.awssdk.services.eventbridge.model.PutEventsRequest
@@ -96,7 +97,9 @@ class OutboxRelay {
         n
     }
 
-    /** 事务内认领一批。Groovy 的 withTransaction 在返回前提交，确保投递时行锁已释放。 */
+    /** 事务内认领一批。SELECT ... FOR UPDATE SKIP LOCKED 的行锁必须在事务内才有效，
+     * 否则 JDBC auto-commit 在每条语句后立即释放锁，多实例会同时 claim 同一批 PENDING 行。 */
+    @Transactional(rollbackOn = Throwable)
     List<OutboxEvent> claimBatch() {
         def ids = outbox.lockDueIds(Instant.now(), batchSize)
         if (ids.isEmpty()) return []

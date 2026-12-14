@@ -1,25 +1,43 @@
 package com.acme.shop
 
+import com.acme.shop.domain.Product
+import com.acme.shop.domain.TenantUser
+import com.acme.shop.repo.ProductRepository
+import com.acme.shop.repo.TenantUserRepository
+import com.acme.shop.service.AuthService
 import io.micronaut.context.annotation.Requires
 import io.micronaut.context.event.ApplicationEventListener
 import io.micronaut.data.connection.annotation.Connectable
 import io.micronaut.runtime.event.ApplicationStartupEvent
 import jakarta.inject.Singleton
+import org.slf4j.LoggerFactory
 
 import javax.sql.DataSource
 
 /**
- * 本地/H2 启动初始化：执行 schema.sql，补建未被 @MappedEntity 覆盖、
- * 只由原生 SQL 访问的表（cart_item、idempotency_record）。
+ * 本地/H2 启动初始化：执行 schema.sql，补建原生 SQL 表，写 demo 种子数据。
  * 生产 schema-generate=none 时不加载。
+ *
+ * 种子数据（仅供本地开发/集成测试）：
+ *  - acme-corp 租户 2 个用户（admin / customer）
+ *  - public 租户 1 个商品
  */
 @Singleton
 @Requires(property = 'datasources.default.schema-generate', value = 'create-drop')
 class LocalSchemaInitializer implements ApplicationEventListener<ApplicationStartupEvent> {
-    private final DataSource dataSource
 
-    LocalSchemaInitializer(DataSource dataSource) {
+    private static final log = LoggerFactory.getLogger(LocalSchemaInitializer)
+
+    private final DataSource dataSource
+    private final TenantUserRepository users
+    private final ProductRepository products
+
+    LocalSchemaInitializer(DataSource dataSource,
+                           TenantUserRepository users,
+                           ProductRepository products) {
         this.dataSource = dataSource
+        this.users = users
+        this.products = products
     }
 
     @Override
@@ -46,5 +64,22 @@ class LocalSchemaInitializer implements ApplicationEventListener<ApplicationStar
                 conn.createStatement().withCloseable { it.execute(stmt) }
             }
         }
+
+        seedDemoData()
+    }
+
+    /** 写 demo 数据（H2 create-drop 每次启动都是新库，幂等就行）。 */
+    private void seedDemoData() {
+        String hashAdmin = AuthService.hashPassword('admin123')
+        String hashCust = AuthService.hashPassword('customer123')
+
+        users.save(new TenantUser('acme-corp', 'admin', hashAdmin, 'ADMIN'))
+        users.save(new TenantUser('acme-corp', 'customer', hashCust, 'CUSTOMER'))
+        log.info('seeded tenant_user: acme-corp admin/customer')
+
+        products.save(new Product('acme-corp', 'SKU-001', 'Pro Membership', 9900))
+        products.save(new Product('acme-corp', 'SKU-002', 'Starter Kit', 1990))
+        products.save(new Product('public', 'SKU-003', 'Gift Voucher 50', 5000))
+        log.info('seeded product demo data')
     }
 }

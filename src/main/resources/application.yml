@@ -16,6 +16,20 @@ micronaut:
       application: shop-groovy
       env: ${ENVIRONMENT:local}
 
+  # Micronaut Security JWT
+  security:
+    token:
+      jwt:
+        signatures:
+          secret:
+            secret: ${JWT_SECRET:local-dev-secret-change-me-32chars-minimum!!}
+        generator: {}          # 自动用上面的 secret 签 HS256
+        validator:
+          required-claims:
+            - tenant_id
+            - user_id
+            - role
+
 netty:
   alloc:
     type: ${NETTY_ALLOCATOR:pooled}   # MN5 默认 pooled；小内存容器可切 adaptive
@@ -61,6 +75,13 @@ shop:
     default: public
     # 生产环境强制要求租户头，缺失直接 400
     require-header: ${REQUIRE_TENANT:true}
+
+  # ---------- v3.3：租户登录 / JWT ----------
+  auth:
+    access-token-ttl: ${AUTH_ACCESS_TTL:3600}         # 1 小时
+    # 本地开发允许 X-Tenant-Id header 绕过 JWT，生产必须 false
+    dev-allow-header: ${AUTH_DEV_ALLOW_HEADER:true}
+
   order:
     # 下单后超过该时长未支付 → 订单 EXPIRED + 库存释放
     pay-ttl: ${ORDER_PAY_TTL:15m}

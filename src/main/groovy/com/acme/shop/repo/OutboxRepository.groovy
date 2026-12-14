@@ -1,6 +1,7 @@
 package com.acme.shop.repo
 
 import com.acme.shop.domain.OutboxEvent
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.data.annotation.Query
 import io.micronaut.data.jdbc.annotation.JdbcRepository
 import io.micronaut.data.model.query.builder.sql.Dialect
@@ -69,4 +70,12 @@ interface OutboxRepository extends CrudRepository<OutboxEvent, Long> {
     /** 运维统计：本租户各状态计数（低基数，可直接进指标/看板）。 */
     @Query('SELECT status, COUNT(*) FROM outbox_event WHERE tenant_id = :tenantId GROUP BY status')
     List<Object[]> countByStatusForTenant(String tenantId)
+
+    /** 按聚合根类型+ID 查事件（利用 idx_outbox_aggregate 索引，替代 listByAggregate 的全表 findAll）。
+     *  tenantId 非空时附加租户隔离条件。 */
+    @Query('''SELECT * FROM outbox_event
+              WHERE aggregate_type = :aggregateType AND aggregate_id = :aggregateId
+              AND (:tenantId IS NULL OR tenant_id = :tenantId)
+              ORDER BY id ASC''')
+    List<OutboxEvent> findByAggregateTypeAndAggregateIdOrderByIdAsc(String aggregateType, String aggregateId, @Nullable String tenantId)
 }

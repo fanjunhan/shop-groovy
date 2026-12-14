@@ -226,3 +226,30 @@ CREATE INDEX IF NOT EXISTS idx_ledger_money   ON payment_ledger(action, occurred
 -- ALTER TABLE payment_callback_receipt ENABLE ROW LEVEL SECURITY;
 -- CREATE POLICY tenant_isolation ON shop_payment USING (tenant_id = current_setting('app.tenant_id', true));
 -- CREATE POLICY tenant_isolation ON payment_ledger USING (tenant_id = current_setting('app.tenant_id', true));
+
+-- ============================================================
+-- v3.3 新增：租户登录
+-- ============================================================
+
+-- 租户用户表。一个租户下可以有多个用户（不同 role），
+-- 登录后 JWT 里携带 tenant_id + user_id + role，鉴权过滤器
+-- 从 token 解析并注入 TenantContext + UserContext。
+CREATE TABLE IF NOT EXISTS tenant_user (
+  id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id       VARCHAR(32)   NOT NULL,
+  username        VARCHAR(64)   NOT NULL,
+  password_hash   VARCHAR(128)  NOT NULL,                -- BCrypt, $2a$10$...
+  role            VARCHAR(24)   NOT NULL DEFAULT 'CUSTOMER',  -- CUSTOMER|ADMIN
+  display_name    VARCHAR(100),
+  active          BOOLEAN       NOT NULL DEFAULT TRUE,
+  last_login_at   TIMESTAMP,
+  created_at      TIMESTAMP     DEFAULT CURRENT_TIMESTAMP,
+  updated_at      TIMESTAMP     DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uk_tenant_user UNIQUE (tenant_id, username)
+);
+CREATE INDEX IF NOT EXISTS idx_user_tenant_active ON tenant_user(tenant_id, active);
+
+-- PostgreSQL 追加：
+-- ALTER TABLE tenant_user ENABLE ROW LEVEL SECURITY;
+-- CREATE POLICY tenant_isolation ON tenant_user USING (tenant_id = current_setting('app.tenant_id', true));
+
