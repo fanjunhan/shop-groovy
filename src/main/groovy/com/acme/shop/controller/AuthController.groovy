@@ -37,19 +37,13 @@ class AuthController {
      */
     @Post('/login')
     HttpResponse<LoginResponse> login(@Body LoginRequest req) {
-        try {
-            def resp = auth.login(req)
-            HttpResponse.ok(resp)
-                    .header('X-Tenant-Id', req.tenantId)
-        } catch (Exception e) {
-            // ApiException.Unauthorized 由 GlobalExceptionHandler 处理 → 401
-            throw e
-        }
+        HttpResponse.ok(auth.login(req))
+                .header('X-Tenant-Id', req.tenantId)
     }
 
     /**
      * 健康探针：公开端点，不要求认证。
-     * GET /api/auth/ping → 200 { ok: true }
+     * POST /api/auth/ping → 200 { ok: true }
      */
     @Post('/ping')
     Map ping() {

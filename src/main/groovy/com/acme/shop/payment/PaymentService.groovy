@@ -290,7 +290,7 @@ class PaymentService {
         String finalReason = reason ?: 'USER_CLOSE'
 
         // ---- 事务内：DB 写入（极快，微秒级） ----
-        boolean settled = transactionOperations.execute { status ->
+        boolean settled = transactionOperations.executeWrite { status ->
             int n = payments.markTerminal(tenantId, p.id, Payment.Status.CLOSED, 'CLOSED', finalReason, Instant.now())
             if (n != 1) return false
             outbox.append('PAYMENT', p.id, new PaymentFailed(tenantId, p.payNo, p.orderNo, p.channel,
@@ -339,7 +339,7 @@ class PaymentService {
         }
 
         String channelToClose = old.channel
-        Payment result = transactionOperations.execute { status ->
+        Payment result = transactionOperations.executeWrite { status ->
             payments.markTerminal(tenantId, old.id, Payment.Status.CLOSED, 'RETRY', '用户重试换新支付单', Instant.now())
             ledger.save(new PaymentLedger(tenantId, old.id, old.payNo, old.orderNo, PaymentLedger.Action.CLOSED,
                     0L, old.currency, old.channel, old.channelTradeNo, 'RETRY', "superseded by retry"))

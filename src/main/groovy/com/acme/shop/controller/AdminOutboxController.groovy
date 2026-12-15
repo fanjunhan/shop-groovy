@@ -5,11 +5,10 @@ import com.acme.shop.dto.OkResponse
 import com.acme.shop.error.ApiException
 import com.acme.shop.repo.OutboxRepository
 import com.acme.shop.tenancy.TenantContext
+import com.acme.shop.tenancy.UserContext
 import groovy.transform.CompileStatic
 import io.micronaut.http.HttpResponse
 import io.micronaut.http.annotation.*
-import io.micronaut.security.annotation.Secured
-import io.micronaut.security.rules.SecurityRule
 import io.micronaut.validation.Validated
 import jakarta.validation.constraints.Min
 import org.slf4j.LoggerFactory
@@ -29,12 +28,11 @@ import org.slf4j.LoggerFactory
  *       因此「消费端幂等」这道防线依然有效。</li>
  * </ul>
  *
- * <p>生产环境请把 @Secured 换成具体角色（如 @Secured('SERVICE_ADMIN')），
- * 并在 API Gateway / ALB 层再加一层内网或 IAM 鉴权 —— 这是能触发下游副作用的写接口。
+ * <p>鉴权由 TenantFilter 统一处理：/admin/** 必须携带有效 JWT 且 role=ADMIN。
+ * 审计日志使用 JWT 中的用户名，不信任可伪造的 X-Admin-User。
  */
 @CompileStatic
 @Validated
-@Secured(SecurityRule.IS_ANONYMOUS)
 @Controller('/admin/outbox')
 class AdminOutboxController {
 
@@ -42,10 +40,17 @@ class AdminOutboxController {
 
     private final OutboxRepository outbox
     private final TenantContext tenantContext
+    private final UserContext userContext
 
-    AdminOutboxController(OutboxRepository outbox, TenantContext tenantContext) {
+    AdminOutboxController(OutboxRepository outbox, TenantContext tenantContext, UserContext userContext) {
         this.outbox = outbox
         this.tenantContext = tenantContext
+        this.userContext = userContext
+    }
+
+    private String operator() {
+        def user = userContext.get()
+        user ? "${user.username}(${user.userId})" : 'anonymous'
     }
 
     /** DLQ 列表：只返回本租户的 DEAD 事件。 */
@@ -72,7 +77,6 @@ class AdminOutboxController {
      */
     @Post('/{id}/replay')
     HttpResponse<OkResponse> replay(Long id,
-                                    @Header('X-Admin-User') String operator,
                                     @QueryValue(defaultValue = 'false') Boolean forceSettled) {
         String tenant = tenantContext.require()
         def e = outbox.findByIdAndTenantId(id, tenant).orElseThrow {
@@ -89,7 +93,7 @@ class AdminOutboxController {
             throw new ApiException.Conflict("事件 $id 重放失败（并发修改），请重试", 'OUTBOX_REQUEUE_FAILED')
         }
         log.warn('[AUDIT] outbox replay tenant={} id={} type={} aggregate={} by={} prevStatus={} error={}',
-                tenant, id, e.eventType, e.aggregateId, operator ?: 'anonymous', e.status, e.lastError)
+                tenant, id, e.eventType, e.aggregateId, operator(), e.status, e.lastError)
         HttpResponse.accepted().body(OkResponse.of("事件 $id 已重新入队"))
     }
 
@@ -98,15 +102,14 @@ class AdminOutboxController {
      * 大批量时建议先修根因（如 EventBridge 配额、下游权限），否则会再次全部 DEAD。
      */
     @Post('/replay-all')
-    OkResponse replayAll(@Header('X-Admin-User') String operator,
-                         @QueryValue(defaultValue = '500') @Min(1L) Integer limit) {
+    OkResponse replayAll(@QueryValue(defaultValue = '500') @Min(1L) Integer limit) {
         String tenant = tenantContext.require()
         def dead = outbox.findByTenantIdAndStatusOrderByIdDesc(tenant, OutboxEvent.Status.DEAD, Math.min(limit, 500))
         int ok = 0
         for (def e : dead) {
             ok += outbox.requeue(e.id)
         }
-        log.warn('[AUDIT] outbox replay-all tenant={} count={}/{} by={}', tenant, ok, dead.size(), operator ?: 'anonymous')
+        log.warn('[AUDIT] outbox replay-all tenant={} count={}/{} by={}', tenant, ok, dead.size(), operator())
         OkResponse.of("已重新入队 $ok 条 DEAD 事件")
     }
 

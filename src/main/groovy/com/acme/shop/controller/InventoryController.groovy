@@ -4,14 +4,11 @@ import com.acme.shop.service.InventoryService
 import com.acme.shop.tenancy.TenantContext
 import groovy.transform.CompileStatic
 import io.micronaut.http.annotation.*
-import io.micronaut.security.annotation.Secured
-import io.micronaut.security.rules.SecurityRule
 
 import jakarta.validation.constraints.Min
 
 @CompileStatic
 @Controller('/api/inventory')
-@Secured(SecurityRule.IS_ANONYMOUS)
 class InventoryController {
 
     private final InventoryService inventory

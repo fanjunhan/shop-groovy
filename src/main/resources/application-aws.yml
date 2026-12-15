@@ -27,6 +27,10 @@ metrics:
       step: PT1M
 
 shop:
+  auth:
+    # 生产不提供默认值：未配置 JWT_SECRET 时直接启动失败，避免使用公开密钥。
+    jwt-secret: ${JWT_SECRET}
+    dev-allow-header: false
   cart:
     backend: dynamo                        # DynamoCartRepository 生效，否则 JDBC
     table: ${shop.service-id:shop-api}-cart

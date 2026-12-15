@@ -20,8 +20,6 @@ import io.micronaut.http.annotation.Get
 import io.micronaut.http.annotation.Header
 import io.micronaut.http.annotation.PathVariable
 import io.micronaut.http.annotation.Post
-import io.micronaut.security.annotation.Secured
-import io.micronaut.security.rules.SecurityRule
 import io.micronaut.validation.Validated
 import org.slf4j.LoggerFactory
 
@@ -34,7 +32,6 @@ import org.slf4j.LoggerFactory
  */
 @CompileStatic
 @Validated
-@Secured(SecurityRule.IS_ANONYMOUS)
 @Controller('/api/payments')
 class PaymentController {
 

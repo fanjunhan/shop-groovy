@@ -240,7 +240,7 @@ CREATE TABLE IF NOT EXISTS tenant_user (
   username        VARCHAR(64)   NOT NULL,
   password_hash   VARCHAR(128)  NOT NULL,                -- BCrypt, $2a$10$...
   role            VARCHAR(24)   NOT NULL DEFAULT 'CUSTOMER',  -- CUSTOMER|ADMIN
-  display_name    VARCHAR(100),
+  display_name    VARCHAR(100)   NULL,
   active          BOOLEAN       NOT NULL DEFAULT TRUE,
   last_login_at   TIMESTAMP,
   created_at      TIMESTAMP     DEFAULT CURRENT_TIMESTAMP,

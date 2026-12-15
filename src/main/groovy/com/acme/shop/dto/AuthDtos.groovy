@@ -1,7 +1,6 @@
 package com.acme.shop.dto
 
 import groovy.transform.CompileStatic
-import io.micronaut.core.annotation.Nullable
 import io.micronaut.serde.annotation.Serdeable
 
 /**
@@ -16,7 +15,6 @@ class LoginRequest {
     String password
 
     /** 登录后是否返回 refresh token（默认 false，简化版只发 access token）。 */
-    @Nullable
     boolean rememberMe
 }
 

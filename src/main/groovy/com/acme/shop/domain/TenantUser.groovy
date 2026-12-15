@@ -1,6 +1,7 @@
 package com.acme.shop.domain
 
 import groovy.transform.CompileStatic
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.data.annotation.GeneratedValue
 import io.micronaut.data.annotation.Id
 import io.micronaut.data.annotation.MappedEntity
@@ -35,18 +36,22 @@ class TenantUser {
     @MappedProperty('role')
     String role = 'CUSTOMER'   // CUSTOMER | ADMIN
 
+    @Nullable
     @MappedProperty('display_name')
     String displayName
 
     @MappedProperty('active')
     boolean active = true
 
+    @Nullable
     @MappedProperty('last_login_at')
     Instant lastLoginAt
 
+    @Nullable
     @MappedProperty('created_at')
     Instant createdAt = Instant.now()
 
+    @Nullable
     @MappedProperty('updated_at')
     Instant updatedAt = Instant.now()
 

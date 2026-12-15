@@ -43,7 +43,6 @@ dependencies {
     implementation platform("io.micronaut.aws:micronaut-aws-bom:5.1.1")
     implementation platform("io.micronaut.groovy:micronaut-groovy-bom:5.1.0")
     implementation platform("io.micronaut.micrometer:micronaut-micrometer-bom")
-    implementation platform("io.micronaut.security:micronaut-security-bom")
 
     // ---- 核心依赖 ----
     // Groovy 源码的注解处理由 AST 变换完成，必须出现在 compileClasspath 上
@@ -56,8 +55,8 @@ dependencies {
     implementation 'io.micronaut.data:micronaut-data-jdbc'
     implementation 'io.micronaut.sql:micronaut-jdbc-hikari'
     implementation 'io.micronaut.micrometer:micronaut-micrometer-core'
-    implementation 'io.micronaut.security:micronaut-security'
-    implementation 'io.micronaut.security:micronaut-security-jwt'
+    // 原生 JWT 签名/验签 —— 绕开 Micronaut Security filter（MN5 filter 链先于自定义 filter）
+    implementation 'com.nimbusds:nimbus-jose-jwt:9.37.4'
     implementation 'org.mindrot:jbcrypt:0.4'   // BCrypt 密码哈希，轻量无 Spring 依赖
     implementation 'io.projectreactor:reactor-core'
     implementation 'org.apache.groovy:groovy-json'

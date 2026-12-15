@@ -10,15 +10,12 @@ import com.acme.shop.tenancy.TenantContext
 import groovy.transform.CompileStatic
 import io.micronaut.http.HttpResponse
 import io.micronaut.http.annotation.*
-import io.micronaut.security.annotation.Secured
-import io.micronaut.security.rules.SecurityRule
 import io.micronaut.validation.Validated
 
 /** 购物车与下单。customerId 生产应从 JWT 主体解析，这里允许请求参数便于联调。 */
 @CompileStatic
 @Validated
 @Controller('/api/cart')
-@Secured(SecurityRule.IS_ANONYMOUS)
 class CheckoutController {
 
     private final CartService cartService

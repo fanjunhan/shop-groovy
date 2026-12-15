@@ -4,7 +4,7 @@ import groovy.transform.CompileStatic
 import jakarta.inject.Singleton
 
 /**
- * 当前请求的用户上下文。和 TenantContext 并列，由 JwtAuthFilter 从 JWT 里注入。
+ * 当前请求的用户上下文。和 TenantContext 并列，由 TenantFilter 从 JWT 里注入。
  * ThreadLocal 存储；跨线程传递同 TenantContext 一样由 AuthPropagation 处理。
  */
 @CompileStatic
