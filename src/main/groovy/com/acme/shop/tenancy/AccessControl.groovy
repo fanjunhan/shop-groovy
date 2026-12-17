@@ -1,0 +1,71 @@
+package com.acme.shop.tenancy
+
+import com.acme.shop.error.ApiException
+import groovy.transform.CompileStatic
+import jakarta.inject.Singleton
+
+/**
+ * 身份与授权收口：所有“以 customerId 寻址”的资源访问都必须经过本类。
+ *
+ * <p>规则：
+ * <ul>
+ *   <li>普通用户（非 ADMIN）只能访问 customerId == 当前 JWT user_id 的资源；</li>
+ *   <li>ADMIN 可代操作/查看任意 customerId，用于客服或运维排障；</li>
+ *   <li>本地开发模式 X-Tenant-Id 虽然注入为 ADMIN，但生产环境 dev-allow-header=false，不会生效。</li>
+ * </ul>
+ */
+@CompileStatic
+@Singleton
+class AccessControl {
+
+    private final UserContext userContext
+
+    AccessControl(UserContext userContext) {
+        this.userContext = userContext
+    }
+
+    UserContext.UserInfo requireUser() {
+        def user = userContext.get()
+        if (user == null) {
+            throw new ApiException.Unauthorized('需要登录用户上下文', 'USER_REQUIRED')
+        }
+        user
+    }
+
+    boolean isAdmin() {
+        requireUser().role == 'ADMIN'
+    }
+
+    void requireAdmin() {
+        if (!isAdmin()) {
+            throw new ApiException.Forbidden('该操作需要 ADMIN 角色', 'ADMIN_REQUIRED')
+        }
+    }
+
+    /**
+     * 解析本次请求实际使用的 customerId。
+     * 普通用户传入的 customerId 必须等于自己的 user_id，否则 403；ADMIN 可指定任意 customerId。
+     */
+    String resolveCustomerId(String requested) {
+        def user = requireUser()
+        if (user.role == 'ADMIN') {
+            if (!requested) {
+                throw new ApiException.BadRequest('customerId 必填', 'CUSTOMER_REQUIRED')
+            }
+            return requested
+        }
+        if (!requested || requested != user.userId) {
+            throw new ApiException.Forbidden('仅允许访问当前登录客户的数据', 'CUSTOMER_SCOPE_FORBIDDEN')
+        }
+        user.userId
+    }
+
+    /** 校验已有资源归属（如支付单上的 customerId）。 */
+    void assertOwner(String customerId) {
+        def user = requireUser()
+        if (user.role == 'ADMIN') return
+        if (!customerId || customerId != user.userId) {
+            throw new ApiException.Forbidden('无权访问其他客户的资源', 'RESOURCE_OWNER_FORBIDDEN')
+        }
+    }
+}

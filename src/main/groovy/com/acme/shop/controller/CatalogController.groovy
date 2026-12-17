@@ -3,6 +3,7 @@ package com.acme.shop.controller
 import com.acme.shop.domain.Product
 import com.acme.shop.dto.ProductView
 import com.acme.shop.service.CatalogService
+import com.acme.shop.tenancy.AccessControl
 import com.acme.shop.tenancy.TenantContext
 import groovy.transform.CompileStatic
 import io.micronaut.http.HttpResponse
@@ -19,10 +20,12 @@ class CatalogController {
 
     private final CatalogService catalog
     private final TenantContext tenantContext
+    private final AccessControl access
 
-    CatalogController(CatalogService catalog, TenantContext tenantContext) {
+    CatalogController(CatalogService catalog, TenantContext tenantContext, AccessControl access) {
         this.catalog = catalog
         this.tenantContext = tenantContext
+        this.access = access
     }
 
     @Get
@@ -32,7 +35,10 @@ class CatalogController {
     ProductView get(long id) { catalog.get(id) }
 
     @Post
-    HttpResponse<Product> create(@NotBlank String sku, @NotBlank String name, @Min(1L) long priceCents) {
+    HttpResponse<Product> create(@QueryValue @NotBlank String sku,
+                                  @QueryValue @NotBlank String name,
+                                  @QueryValue @Min(1L) long priceCents) {
+        access.requireAdmin()
         HttpResponse.created(catalog.create(sku, name, priceCents))
     }
 }

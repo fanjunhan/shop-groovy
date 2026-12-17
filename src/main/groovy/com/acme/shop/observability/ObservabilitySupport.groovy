@@ -61,6 +61,11 @@ class ObservabilitySupport {
         counter('shop.outbox.deliver', 'outcome', outcome)
     }
 
+    /** 事件消费结果。outcome ∈ {HANDLED, DUPLICATE} */
+    void eventConsumed(String outcome) {
+        counter('shop.event.consumed', 'outcome', outcome)
+    }
+
     /** 对账释放结果。outcome ∈ {RELEASED, SKIPPED, FAILED} */
     void reconciliation(String outcome) {
         counter('shop.reconciliation.release', 'outcome', outcome)

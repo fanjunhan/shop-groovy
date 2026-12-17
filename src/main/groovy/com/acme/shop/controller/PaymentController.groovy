@@ -10,6 +10,7 @@ import com.acme.shop.payment.PaymentService
 import com.acme.shop.payment.channel.CallbackResult
 import com.acme.shop.payment.channel.ChannelRouter
 import com.acme.shop.payment.channel.ChargeResult
+import com.acme.shop.tenancy.AccessControl
 import com.acme.shop.tenancy.TenantContext
 import groovy.transform.CompileStatic
 import io.micronaut.http.HttpRequest
@@ -40,23 +41,30 @@ class PaymentController {
     private final PaymentService payments
     private final ChannelRouter router
     private final TenantContext tenantContext
+    private final AccessControl access
 
-    PaymentController(PaymentService payments, ChannelRouter router, TenantContext tenantContext) {
+    PaymentController(PaymentService payments, ChannelRouter router,
+                      TenantContext tenantContext, AccessControl access) {
         this.payments = payments
         this.router = router
         this.tenantContext = tenantContext
+        this.access = access
     }
 
-    /** 查询支付单。 */
+    /** 查询支付单。普通用户只能查看自己的支付单，ADMIN 可查看本租户任意支付单。 */
     @Get('/{payNo}')
     PaymentView get(@PathVariable String payNo) {
-        PaymentView.of(payments.require(tenantContext.require(), payNo))
+        def p = payments.require(tenantContext.require(), payNo)
+        access.assertOwner(p.customerId)
+        PaymentView.of(p)
     }
 
     /** 发起预下单，返回唤起凭据。幂等：已有 channelTradeNo 直接复用。 */
     @Post('/{payNo}/charge')
     ChargeView charge(@PathVariable String payNo, @Body ChargeRequest req) {
         def tenant = tenantContext.require()
+        def owned = payments.require(tenant, payNo)
+        access.assertOwner(owned.customerId)
         ChargeResult r = payments.charge(tenant, payNo)
         def p = payments.require(tenant, payNo)
         new ChargeView(payNo: p.payNo, orderNo: p.orderNo, amountCents: p.payAmountCents,
@@ -66,13 +74,12 @@ class PaymentController {
 
     /**
      * 渠道异步通知入口。<b>先验签，后业务</b>，顺序不可颠倒。
-     * 验签失败返回 400，渠道会按自身策略重试 —— 这是期望行为，不是缺陷。
+     * 租户由 payNo 反查（不信任 X-Tenant-Id）；验签失败返回 400，渠道会按自身策略重试。
      */
     @Post('/notify/{channel}')
     HttpResponse<CallbackAck> notify(@PathVariable String channel,
                                       @Header('X-Mock-Sign') String mockSign,
                                       HttpRequest<String> request) {
-        String tenant = request.headers.get('X-Tenant-Id')
         String body = request.body.orElse('')
         Map<String, String> headers = ['X-Mock-Sign': mockSign ?: '']
 
@@ -84,11 +91,13 @@ class PaymentController {
             return HttpResponse.badRequest(CallbackAck.fail('VERIFY_FAILED'))
         }
 
-        if (!tenant) {
-            // 生产渠道不带租户头：按 payNo 反查租户。这里显式拒绝，
-            // 是因为示例的渠道报文不含租户信息；接真实渠道时必须实现反查，不能省略。
-            log.error('callback missing tenant resolution channel={} payNo={}', channel, cb.outTradeNo)
-            return HttpResponse.badRequest(CallbackAck.fail('TENANT_UNRESOLVED'))
+        // 渠道通知不带可信租户头：按 payNo 反查唯一租户，避免伪造 X-Tenant-Id 导致入账到错误租户
+        String tenant
+        try {
+            tenant = payments.resolveTenantIdByPayNo(cb.outTradeNo)
+        } catch (ApiException e) {
+            log.warn('callback tenant resolve failed channel={} payNo={} code={}', channel, cb.outTradeNo, e.code)
+            return HttpResponse.badRequest(CallbackAck.fail(e.code ?: 'TENANT_UNRESOLVED'))
         }
 
         // 闭包内用局部变量别名：动态 Groovy 下闭包解析 private 字段会误调用同名 get() 路由方法
@@ -102,6 +111,8 @@ class PaymentController {
     @Post('/{payNo}/backfill')
     PaymentView backfill(@PathVariable String payNo) {
         def tenant = tenantContext.require()
+        def owned = payments.require(tenant, payNo)
+        access.assertOwner(owned.customerId)
         payments.backfill(tenant, payNo)
         PaymentView.of(payments.require(tenant, payNo))
     }
@@ -110,6 +121,8 @@ class PaymentController {
     @Post('/{payNo}/close')
     PaymentView close(@PathVariable String payNo) {
         def tenant = tenantContext.require()
+        def owned = payments.require(tenant, payNo)
+        access.assertOwner(owned.customerId)
         payments.close(tenant, payNo, 'USER_CLOSE')
         PaymentView.of(payments.require(tenant, payNo))
     }
@@ -117,7 +130,10 @@ class PaymentController {
     /** 失败后重试（可换渠道），返回新建的支付单。 */
     @Post('/{payNo}/retry')
     PaymentView retry(@PathVariable String payNo, @Body RetryPaymentRequest req) {
-        PaymentView.of(payments.retry(tenantContext.require(), payNo, req?.channel))
+        def tenant = tenantContext.require()
+        def owned = payments.require(tenant, payNo)
+        access.assertOwner(owned.customerId)
+        PaymentView.of(payments.retry(tenant, payNo, req?.channel))
     }
 
     /** 台账：资金流水，排查与举证用。 */
@@ -125,6 +141,7 @@ class PaymentController {
     List<Map> ledger(@PathVariable String payNo) {
         def tenant = tenantContext.require()
         def p = payments.require(tenant, payNo)
+        access.assertOwner(p.customerId)
         payments.ledgerOf(tenant, p.id).collect {
             [id: it.id, action: it.action?.name(), amountCents: it.amountCents,
              channelTradeNo: it.channelTradeNo, source: it.source, occurredAt: it.occurredAt?.toString()]

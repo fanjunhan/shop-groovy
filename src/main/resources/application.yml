@@ -102,11 +102,20 @@ shop:
     # 连续失败达到该次数置 DEAD，等 /admin/outbox 人工重放（不自动重试）
     max-attempts: ${OUTBOX_MAX_ATTEMPTS:8}
 
-  # 事件出口（outbox relay 的目标）
+  # 事件出口（outbox relay 的目标）与消费端
   events:
     backend: ${EVENTS_BACKEND:memory}    # memory（本地/测试）| eventbridge（生产，由 OutboxRelay 投递）
     bus: ${EVENT_BUS:shop-events}
     source: ${EVENT_SOURCE:com.acme.shop}
+    # 消费端去重后端：jdbc（本地/测试）| dynamo（生产）
+    dedup: ${EVENTS_DEDUP:jdbc}
+    # SQS 消费入口（EventBridge → SQS → 消费者）；本地默认关闭
+    sqs:
+      enabled: ${EVENTS_SQS_ENABLED:false}
+      queue-url: ${EVENTS_QUEUE_URL:}
+      max-messages: ${EVENTS_SQS_MAX_MESSAGES:10}
+      wait-time: ${EVENTS_SQS_WAIT_TIME:20s}
+      poll-interval: ${EVENTS_SQS_POLL_INTERVAL:1s}
 
   # ---------- 修复项 3：对账 ----------
   reconciliation:

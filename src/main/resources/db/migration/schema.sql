@@ -253,3 +253,17 @@ CREATE INDEX IF NOT EXISTS idx_user_tenant_active ON tenant_user(tenant_id, acti
 -- ALTER TABLE tenant_user ENABLE ROW LEVEL SECURITY;
 -- CREATE POLICY tenant_isolation ON tenant_user USING (tenant_id = current_setting('app.tenant_id', true));
 
+-- ============================================================
+-- v3.4 新增：事件消费去重表（SQS 消费者精确一次处理）
+-- ============================================================
+
+-- pk 约定：IDEM#{tenantId}#evt#{eventId}，主键唯一约束是并发重复消息只处理一次的保证。
+-- 生产使用 DynamoDB 幂等表时可不用本表；JDBC 去重/本地测试使用。
+CREATE TABLE IF NOT EXISTS event_consume_record (
+  pk           VARCHAR(200) PRIMARY KEY,
+  tenant_id    VARCHAR(32)  NOT NULL,
+  event_id     VARCHAR(96)  NOT NULL,
+  consumed_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_event_consume_tenant ON event_consume_record(tenant_id, consumed_at DESC);
+

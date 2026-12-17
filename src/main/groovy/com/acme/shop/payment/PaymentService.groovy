@@ -383,6 +383,25 @@ class PaymentService {
         payments.findByTenantIdAndPayNo(tenantId, payNo)
     }
 
+    /**
+     * 渠道回调租户反查：回调不带租户头，按 payNo 唯一解析租户。
+     * 如果历史数据出现跨租户同号，直接拒绝而不是猜测，避免把通知记到错误租户。
+     */
+    String resolveTenantIdByPayNo(String payNo) {
+        if (!payNo) {
+            throw new ApiException.BadRequest('缺少支付单号', 'PAYMENT_NO_REQUIRED')
+        }
+        List<String> tenants = payments.findTenantIdsByPayNo(payNo)
+        if (tenants.isEmpty()) {
+            throw new ApiException.NotFound("支付单 ${payNo} 不存在", 'PAYMENT_NOT_FOUND')
+        }
+        if (tenants.size() > 1) {
+            log.error('payNo {} exists in multiple tenants: {}', payNo, tenants)
+            throw new ApiException.Conflict('支付单号对应多个租户，无法安全解析', 'PAYMENT_TENANT_AMBIGUOUS')
+        }
+        tenants.first()
+    }
+
     List<Payment> listByOrder(String tenantId, Long orderId) {
         payments.findByTenantIdAndOrderIdOrderByIdDesc(tenantId, orderId)
     }

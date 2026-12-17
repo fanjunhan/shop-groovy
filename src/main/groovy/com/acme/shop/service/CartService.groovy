@@ -19,8 +19,8 @@ class CartService {
 
     CartView view(String tenantId, String customerId) {
         def items = cart.load(tenantId, customerId)
-        new CartView(tenantId: tenantId, customerId: customerId, items: items,
-            totalCents: items.sum { it.lineTotalCents() } as long ?: 0L)
+        long total = items.isEmpty() ? 0L : (items.sum { it.lineTotalCents() } as long)
+        new CartView(tenantId: tenantId, customerId: customerId, items: items, totalCents: total)
     }
 
     CartView addItem(String tenantId, String customerId, String sku, int qty) {

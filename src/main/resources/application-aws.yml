@@ -40,8 +40,14 @@ shop:
   dynamo:
     auto-create: false                     # 生产用 IaC 建表，这里只给本地/Staging 用
   events:
-    backend: eventbridge                   # EventBridgePublisher 替换 InMemoryEventBus
+    backend: eventbridge                   # OutboxRelay 投递到 EventBridge
     bus: ${shop.service-id:shop-api}-events
+    dedup: dynamo                          # 消费端去重用 DynamoDB 条件写
+    sqs:
+      enabled: true
+      queue-url: ${EVENTS_QUEUE_URL:}       # EventBridge 规则 → SQS 主队列 URL（必填）
+      max-messages: ${EVENTS_SQS_MAX_MESSAGES:10}
+      wait-time: ${EVENTS_SQS_WAIT_TIME:20s}
 
 # DynamoDB 表设计（生产由 Terraform/CDK 建）：
 #   shop-cart:        pk(HASH) sk(RANGE)，开启 expireAt TTL

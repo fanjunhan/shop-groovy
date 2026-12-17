@@ -18,6 +18,10 @@ interface PaymentRepository extends CrudRepository<Payment, Long> {
 
     Optional<Payment> findByTenantIdAndPayNo(String tenantId, String payNo)
 
+    /** 回调租户反查：渠道通知不带租户头，按 payNo 查所有可能租户，调用方需校验唯一性。 */
+    @Query('SELECT DISTINCT tenant_id FROM shop_payment WHERE pay_no = :payNo')
+    List<String> findTenantIdsByPayNo(String payNo)
+
     Optional<Payment> findByTenantIdAndIdempotencyKey(String tenantId, String idempotencyKey)
 
     Optional<Payment> findByChannelTradeNo(String channelTradeNo)
