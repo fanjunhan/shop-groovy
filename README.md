@@ -1,6 +1,6 @@
-# micronaut-groovy-shop v3.3
+# micronaut-groovy-shop v3.4
 
-基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、对账、事务性发件箱和 JWT 登录。
+基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、对账、事务性发件箱、SQS 事件消费和 JWT 身份授权。
 
 当前代码已在 Windows / JDK 25 下完成构建和 HTTP 链路验证：
 
@@ -15,8 +15,11 @@
 | 租户登录 | `AuthService` + Nimbus HS256 JWT + BCrypt | 租户内用户登录、token 验签、过期与签发者校验 |
 | 请求鉴权 | `TenantFilter` + `TenantContext` + `UserContext` | 注入租户/用户上下文、traceId、MDC 和租户并发限制 |
 | 管理端点授权 | `/admin/**` 要求 `ADMIN` | DLQ 查询、详情和人工重放的角色控制与审计 |
+| 身份与资源授权 | `AccessControl` + JWT `user_id` | 普通用户只能访问自己的购物车、订单和支付单；ADMIN 可代操作；商品/库存写操作仅 ADMIN |
+| 支付回调安全 | 渠道验签 + `payNo` 租户反查 | 不信任可伪造的 `X-Tenant-Id`，回调按支付单号唯一解析租户后入账 |
 | 幂等下单 | `IdempotencyService` + JDBC / DynamoDB store | 同 key 并发提交导致重复下单、重复扣库存 |
 | 事务性发件箱 | `OutboxAppender` + `OutboxRelay` + `LocalOutboxRelay` | 业务已提交但事件投递失败造成丢事件 |
+| 事件消费闭环 | `SqsEventConsumer` + `EventDispatcher` + 消费去重 + DLQ | 至少一次投递下的重复消费、失败重试与毒消息隔离 |
 | 订单与对账 | `PENDING_STOCK` + `StockReservation` + `OrderReconciliationJob` | 进程崩溃后留下已扣库存的孤儿订单 |
 | 支付域 | `PaymentService` + 渠道路由 + 回调回执 + 资金台账 | 重复回调、金额不符、回调丢失、重复退款与失败重试 |
 | 指标降基数 | `ObservabilitySupport` | 避免把 tenantId 作为全局指标维度导致 CloudWatch 费用膨胀 |
@@ -140,7 +143,9 @@ curl.exe http://localhost:8080/api/catalog -H "Authorization: Bearer <ACCESS_TOK
 
 ### 4. 完整联调示例
 
-以下示例使用 PowerShell，变量 `$headers` 来自上一步登录。商品 `1` 是本地种子数据中的 `SKU-001`。
+以下示例使用 PowerShell，变量 `$headers` 来自上一步 **admin 登录**（ADMIN 可代任意 `customerId` 操作）。商品 `1` 是本地种子数据中的 `SKU-001`。
+
+> 普通用户（CUSTOMER）调用购物车/订单接口时，路径中的 `{customerId}` 必须等于登录响应里的 `user.userId`（种子用户 `customer` 为 `2`），否则返回 `403 CUSTOMER_SCOPE_FORBIDDEN`。
 
 ```powershell
 # 初始化库存：注意 body 必须是 JSON，total 从请求体绑定
@@ -178,7 +183,7 @@ Invoke-RestMethod -Uri "http://localhost:8080/api/payments/$($order.payNo)/ledge
 curl.exe http://localhost:8080/api/catalog -H "X-Tenant-Id: acme-corp"
 ```
 
-该模式由 `shop.auth.dev-allow-header` 控制，默认仅建议在 local/test 使用；`aws` 环境已强制设为 `false`。
+该模式由 `shop.auth.dev-allow-header` 控制，默认仅建议在 local/test 使用；`aws` 环境已强制设为 `false`。`X-Tenant-Id` 开发模式注入的用户角色为本地 ADMIN，会跳过普通用户的客户归属校验，不能用于验证越权边界。
 
 ## 认证与授权规则
 
@@ -196,6 +201,19 @@ curl.exe http://localhost:8080/api/catalog -H "X-Tenant-Id: acme-corp"
 JWT 使用 HS256，claims 包含 `iss=shop-groovy`、`exp`、`tenant_id`、`user_id`、`username` 和 `role`。验签失败、过期、缺少必要 claims 或签发者不正确均返回 `401`；普通用户访问管理端点返回 `403`。
 
 生产环境必须设置至少 32 字节的高熵 `JWT_SECRET`。`application-aws.yml` 不提供默认密钥，未配置时应用会启动失败。
+
+### 事件消费链路
+
+```text
+业务事务写 outbox → OutboxRelay → EventBridge → SQS
+  → SqsEventConsumer → EventMessageProcessor → EventDispatcher → OrderPlacedConsumer
+```
+
+- **消息格式**：支持 EventBridge 标准 envelope（`detail-type` + `detail`）和直投 JSON（事件类型来自 SQS 消息属性 `eventType` 或消息体 `type`/`eventType` 字段）。
+- **ACK 语义**：处理成功或重复消息才删除 SQS 消息；解析失败、无处理器或处理器抛异常时不删除，等待 visibility timeout 重投，由队列 redrive policy 在超过 `maxReceiveCount` 后送入 DLQ。
+- **消费幂等**：按 `tenantId + eventId` 抢占去重记录（`IDEM#{tenantId}#evt#{eventId}`）；本地/测试默认 JDBC 表 `event_consume_record`，AWS 环境使用 DynamoDB 条件写，TTL 7 天。
+- **本地默认关闭**：`shop.events.sqs.enabled=false`，因此本地不会连接 SQS；AWS 环境需提供 `EVENTS_QUEUE_URL`，缺少时应用会启动失败。
+- **扩展新事件**：实现 `DomainEventHandler` 并注册为 Bean，即可被 `EventDispatcher` 自动路由；当前内置 `order.placed` → `OrderPlacedConsumer` 示例。
 
 ## 主要 HTTP 接口
 
@@ -319,7 +337,7 @@ X-Mock-Sign = sha256Hex(rawBody + "|mock-secret")
    - 设置 `SCHEMA_GENERATE=none`；
    - 关闭并移除 MOCK 支付渠道；
    - 在 API Gateway / ALB 与服务侧继续实施网络、限流和审计策略；
-   - 为真实支付渠道实现租户反查、正式验签、证书/密钥管理和回调报文映射。
+   - 为真实支付渠道实现正式验签、证书/密钥管理和回调报文映射（租户反查已按 `payNo` 实现）。
 
 ## 当前已知边界
 
