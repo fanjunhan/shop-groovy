@@ -8,7 +8,7 @@ import io.micronaut.data.repository.CrudRepository
 
 import java.time.Instant
 
-@JdbcRepository(dialect = Dialect.H2)
+@JdbcRepository(dialect = Dialect.ANSI)
 interface PaymentLedgerRepository extends CrudRepository<PaymentLedger, Long> {
 
     List<PaymentLedger> findByTenantIdAndPaymentIdOrderById(String tenantId, Long paymentId)

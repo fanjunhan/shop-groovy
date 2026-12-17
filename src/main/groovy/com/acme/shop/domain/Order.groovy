@@ -116,11 +116,13 @@ class Order {
         cancelReason = 'RECONCILIATION_TIMEOUT'
     }
 
+    @Transient
     boolean isTerminal() {
         status == Status.FULFILLED || status == Status.CANCELLED || status == Status.EXPIRED
     }
 
     /** 是否已过支付/确认期限。仅 PENDING_STOCK 有意义。 */
+    @Transient
     boolean isExpired(Instant now = Instant.now()) {
         status == Status.PENDING_STOCK && expiresAt != null && now.isAfter(expiresAt)
     }

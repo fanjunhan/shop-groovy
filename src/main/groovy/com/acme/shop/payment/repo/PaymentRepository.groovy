@@ -13,7 +13,7 @@ import java.time.Instant
  * 支付单仓储。所有状态推进走条件 UPDATE：受影响行数 1 = 本次赢得竞争，0 = 已被别人处理。
  * 这是无锁幂等的关键 —— 回调线程、查单任务、关单任务并发时无需任何分布式锁。
  */
-@JdbcRepository(dialect = Dialect.H2)
+@JdbcRepository(dialect = Dialect.ANSI)
 interface PaymentRepository extends CrudRepository<Payment, Long> {
 
     Optional<Payment> findByTenantIdAndPayNo(String tenantId, String payNo)

@@ -10,7 +10,7 @@ import io.micronaut.data.repository.CrudRepository
  * 回调收据仓储。插入靠唯一索引 uk_payment_channel_event 挡重放：
  * 冲突时底层抛 DuplicateKeyException，由 PaymentService 翻译成「重复通知」。
  */
-@JdbcRepository(dialect = Dialect.H2)
+@JdbcRepository(dialect = Dialect.ANSI)
 interface CallbackReceiptRepository extends CrudRepository<CallbackReceipt, Long> {
 
     Optional<CallbackReceipt> findByTenantIdAndChannelAndEventId(String tenantId, String channel, String eventId)

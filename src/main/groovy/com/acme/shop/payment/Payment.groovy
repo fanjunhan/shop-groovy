@@ -7,6 +7,7 @@ import io.micronaut.data.annotation.GeneratedValue
 import io.micronaut.data.annotation.Id
 import io.micronaut.data.annotation.MappedEntity
 import io.micronaut.data.annotation.MappedProperty
+import io.micronaut.data.annotation.Transient
 import io.micronaut.data.annotation.Version
 import io.micronaut.serde.annotation.Serdeable
 
@@ -114,6 +115,7 @@ class Payment {
 
     static boolean isTerminal(Status s) { s == Status.PAID || s == Status.FAILED || s == Status.CLOSED }
 
+    @Transient
     boolean isTerminal() { isTerminal(status) }
 
     /** 渠道回调是否可作用于本单。已终态 → false，调用方据此判定「重复回调」。 */

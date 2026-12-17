@@ -6,6 +6,7 @@ import io.micronaut.data.annotation.GeneratedValue
 import io.micronaut.data.annotation.Id
 import io.micronaut.data.annotation.MappedEntity
 import io.micronaut.data.annotation.MappedProperty
+import io.micronaut.data.annotation.Transient
 
 import java.time.Instant
 
@@ -63,6 +64,7 @@ class StockReservation {
 
     StockReservation() {}
 
+    @Transient
     boolean isReleasable() {
         status == Status.RESERVED && bucketIndex >= 0
     }

@@ -17,7 +17,7 @@ import java.time.Instant
  * 两条语句（先 SELECT ... FOR UPDATE SKIP LOCKED 取主键，再按主键 UPDATE），
  * 两条都在同一个 {@link OutboxRepository#claimBatch} 事务里执行，语义等价且双库可跑。
  */
-@JdbcRepository(dialect = Dialect.H2)
+@JdbcRepository(dialect = Dialect.ANSI)
 interface OutboxRepository extends CrudRepository<OutboxEvent, Long> {
 
     /** 取到期待投递事件的主键并加锁；SKIP LOCKED 让多实例并行认领互不阻塞。 */

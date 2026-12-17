@@ -5,7 +5,7 @@
 当前代码已在 Windows / JDK 25 下完成构建和 HTTP 链路验证：
 
 ```text
-9 个 Spock Suite，84 个测试，0 failures / 0 errors
+10 个 Spock Suite，89 个测试（默认 H2 84 个通过；5 个 PostgreSQL 集成测试在 Docker/外部 PostgreSQL 可用时执行）
 ```
 
 ## 核心能力
@@ -20,6 +20,7 @@
 | 幂等下单 | `IdempotencyService` + JDBC / DynamoDB store | 同 key 并发提交导致重复下单、重复扣库存 |
 | 事务性发件箱 | `OutboxAppender` + `OutboxRelay` + `LocalOutboxRelay` | 业务已提交但事件投递失败造成丢事件 |
 | 事件消费闭环 | `SqsEventConsumer` + `EventDispatcher` + 消费去重 + DLQ | 至少一次投递下的重复消费、失败重试与毒消息隔离 |
+| 数据库迁移与方言兼容 | Flyway `V1__baseline.sql` + Repository `Dialect.ANSI` | 生产 PostgreSQL 自动迁移；H2 与 PostgreSQL 共用一套双引号 SQL |
 | 订单与对账 | `PENDING_STOCK` + `StockReservation` + `OrderReconciliationJob` | 进程崩溃后留下已扣库存的孤儿订单 |
 | 支付域 | `PaymentService` + 渠道路由 + 回调回执 + 资金台账 | 重复回调、金额不符、回调丢失、重复退款与失败重试 |
 | 指标降基数 | `ObservabilitySupport` | 避免把 tenantId 作为全局指标维度导致 CloudWatch 费用膨胀 |
@@ -281,8 +282,20 @@ X-Mock-Sign = sha256Hex(rawBody + "|mock-secret")
 | `IdentityScopeSpec` | 普通用户购物车/订单越权 403、ADMIN 代操作、支付单归属校验、回调按 payNo 反查租户、商品/库存写操作仅 ADMIN |
 | `EventConsumerSpec` | EventBridge envelope / 直投 JSON 解析、重复事件幂等跳过、租户隔离、非法消息抛错 |
 | `SqsEventConsumerSpec` | 成功才 ack 删除、失败保留给重投/DLQ、长轮询异常处理、配置校验 |
+| `PostgresIntegrationSpec` | 真实 PostgreSQL：Flyway V1 建表与历史记录、部分唯一索引、订单幂等、并发下单不超卖、多线程 outbox 认领不重复不丢失 |
 
-测试使用 H2 内存库。H2 PostgreSQL 模式与生产 PostgreSQL 的行锁、`ON CONFLICT` 等语义仍可能存在差异；涉及数据库锁和方言的改动，建议再用 Testcontainers PostgreSQL 验证。相关依赖已加入 `build.gradle`，但当前测试尚未默认启用容器。
+默认测试使用 H2 内存库（`MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE`），Repository 统一使用 `Dialect.ANSI`，生成的双引号小写标识符同时兼容 H2 与 PostgreSQL。
+
+PostgreSQL 集成测试优先使用 Docker + Testcontainers（`postgres:16-alpine`）；Docker 不可用时可通过环境变量连接已有 PostgreSQL：
+
+```powershell
+$env:TEST_PG_JDBC_URL = 'jdbc:postgresql://127.0.0.1:5432/shop_test'
+$env:TEST_PG_USER = 'postgres'
+$env:TEST_PG_PASSWORD = 'your-password'
+.\gradlew.bat test --tests "com.acme.shop.PostgresIntegrationSpec" --no-daemon
+```
+
+两者都不可用时该 Spec 会自动跳过，不阻塞普通 H2 测试。
 
 ## 配置速查
 
@@ -292,7 +305,8 @@ X-Mock-Sign = sha256Hex(rawBody + "|mock-secret")
 |---|---|---|
 | `micronaut.server.port` / `SERVER_PORT` | `8080` | HTTP 端口 |
 | `datasources.default.url` / `JDBC_URL` | 内存 H2 | 生产改为 PostgreSQL JDBC URL |
-| `datasources.default.schema-generate` / `SCHEMA_GENERATE` | `create-drop` | 本地自动建表；生产应设为 `none` |
+| `datasources.default.schema-generate` / `SCHEMA_GENERATE` | `create-drop` | 本地自动建表；AWS 环境默认 `none`，由 Flyway 管理 |
+| `flyway.enabled` / `FLYWAY_ENABLED` | `false` | 本地 H2 默认关闭；AWS 环境强制 `true`，执行 `classpath:db/migration/V*__*.sql` |
 | `shop.auth.jwt-secret` / `JWT_SECRET` | 仅本地开发默认值 | HS256 密钥；AWS 必须显式注入 |
 | `shop.auth.access-token-ttl` / `AUTH_ACCESS_TTL` | `3600` | access token 有效期（秒） |
 | `shop.auth.dev-allow-header` / `AUTH_DEV_ALLOW_HEADER` | `true` | 是否允许 `X-Tenant-Id` 代替 JWT；AWS 强制 false |
@@ -327,12 +341,14 @@ X-Mock-Sign = sha256Hex(rawBody + "|mock-secret")
 
 ## 数据库与部署注意事项
 
-1. `src/main/resources/db/migration/schema.sql` 包含商品、订单、购物车、幂等、outbox、库存预留、支付、`tenant_user` 和 `event_consume_record` 等表结构。
-2. **项目尚未接入 Flyway / Liquibase，也没有自动执行完整 `schema.sql` 的生产迁移器。** 本地 `LocalSchemaInitializer` 只在 `schema-generate=create-drop` 时运行，并只补建少量原生 SQL 表和演示数据；生产部署前必须由受控迁移流程执行并审核 SQL。
-3. 存量库升级时，按 `schema.sql` 中的注释和实际版本补齐 `shop_order.idem_owner`、`cancel_reason` 等字段，以及支付域、`tenant_user`、`event_consume_record` 相关表和索引。
-4. 上线初期建议先将 `shop.reconciliation.dry-run` 设为 `true`，观察孤儿订单命中量后再开启实际释放。
-5. 使用 DynamoDB 幂等存储前先建表；使用 EventBridge 前确认 ECS Task Role 具备 `events:PutEvents`、`sqs:ReceiveMessage/DeleteMessage/GetQueueAttributes` 权限，并在 EventBridge 规则目标上配置 SQS 主队列与 redrive policy（`maxReceiveCount` → DLQ），同时配置数据库、密钥、CloudWatch 等最小权限。
-6. 生产必须：
+1. **生产迁移文件：`src/main/resources/db/migration/V1__baseline.sql`**（PostgreSQL / Aurora PostgreSQL），包含商品、订单、购物车、幂等、outbox、库存预留、支付、`tenant_user` 和 `event_consume_record` 等全部表、索引与部分唯一索引。
+2. 本地默认使用 H2：`schema-generate=create-drop` + `LocalSchemaInitializer` 补建原生 SQL 表并写入演示数据；`schema.sql` 仅作为本地/参考 DDL，不参与 Flyway。
+3. AWS 环境（`application-aws.yml`）已设置 `schema-generate=none`、`dialect=POSTGRES` 并开启 `flyway.enabled=true`；应用启动时在 DataSource 就绪前执行 Flyway。
+4. `V1__baseline.sql` 全部使用 `IF NOT EXISTS`，并配合 `baseline-on-migrate=true`、`baseline-version=0`：存量库首次接入 Flyway 时会以版本 0 建立基线，再幂等补齐缺失表、索引和 `shop_order.idem_owner/cancel_reason` 字段。
+5. 后续结构变更请新增 `V2__xxx.sql`，不要修改已在生产执行过的 `V1`；迁移脚本需保持幂等或在升级前评估锁表风险。
+6. 上线初期建议先将 `shop.reconciliation.dry-run` 设为 `true`，观察孤儿订单命中量后再开启实际释放。
+7. 使用 DynamoDB 幂等存储前先建表；使用 EventBridge 前确认 ECS Task Role 具备 `events:PutEvents`、`sqs:ReceiveMessage/DeleteMessage/GetQueueAttributes` 权限，并在 EventBridge 规则目标上配置 SQS 主队列与 redrive policy（`maxReceiveCount` → DLQ），同时配置数据库、密钥、CloudWatch 等最小权限。
+8. 生产必须：
    - 设置高熵 `JWT_SECRET`；
    - 设置 `SCHEMA_GENERATE=none`；
    - 关闭并移除 MOCK 支付渠道；

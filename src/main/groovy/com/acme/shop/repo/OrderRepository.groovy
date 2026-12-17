@@ -19,7 +19,7 @@ import java.time.Instant
  * <p>方言：工程默认 H2（PostgreSQL 模式）。H2 中不识别 BOOLEAN 文本列，
  * 因此状态列以 VARCHAR 存储，枚举在 Java 侧转换，双库行为一致。
  */
-@JdbcRepository(dialect = Dialect.H2)
+@JdbcRepository(dialect = Dialect.ANSI)
 interface OrderRepository extends CrudRepository<Order, Long> {
 
     Optional<Order> findByTenantIdAndOrderNo(String tenantId, String orderNo)

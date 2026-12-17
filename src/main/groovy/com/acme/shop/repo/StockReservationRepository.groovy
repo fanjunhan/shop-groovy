@@ -13,7 +13,7 @@ import java.time.Instant
  * 返回受影响行数：1 = 本次调用方赢得竞争，0 = 已被别人处理 —— 调用方据此决定是否释放库存，
  * 从而保证同一条预留只会被回补一次，无需分布式锁。
  */
-@JdbcRepository(dialect = Dialect.H2)
+@JdbcRepository(dialect = Dialect.ANSI)
 interface StockReservationRepository extends CrudRepository<StockReservation, Long> {
 
     List<StockReservation> findByTenantIdAndOrderId(String tenantId, Long orderId)

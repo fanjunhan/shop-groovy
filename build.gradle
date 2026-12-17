@@ -54,6 +54,8 @@ dependencies {
     implementation 'io.micronaut.serde:micronaut-serde-jackson'
     implementation 'io.micronaut.data:micronaut-data-jdbc'
     implementation 'io.micronaut.sql:micronaut-jdbc-hikari'
+    implementation 'io.micronaut.flyway:micronaut-flyway'
+    runtimeOnly 'org.flywaydb:flyway-database-postgresql'
     implementation 'io.micronaut.micrometer:micronaut-micrometer-core'
     // 原生 JWT 签名/验签 —— 绕开 Micronaut Security filter（MN5 filter 链先于自定义 filter）
     implementation 'com.nimbusds:nimbus-jose-jwt:9.37.4'

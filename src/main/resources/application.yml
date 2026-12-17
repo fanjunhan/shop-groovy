@@ -39,7 +39,9 @@ serde:
 
 datasources:
   default:
-    url: ${JDBC_URL:`jdbc:h2:mem:shop;DB_CLOSE_DELAY=-1;MODE=PostgreSQL`}
+    # DATABASE_TO_LOWER=TRUE：与 PostgreSQL 一致，未加引号的标识符按小写处理；
+    # 配合仓储 ANSI 双引号 SQL，H2 与 PostgreSQL 可使用同一套查询语句。
+    url: ${JDBC_URL:`jdbc:h2:mem:shop;DB_CLOSE_DELAY=-1;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE`}
     username: ${JDBC_USER:sa}
     password: ${JDBC_PASSWORD:''}
     driver-class-name: ${JDBC_DRIVER:org.h2.Driver}
@@ -47,10 +49,22 @@ datasources:
     minimum-idle: ${DB_POOL_MIN:2}
     connection-timeout: 3000
     # Micronaut Data JDBC 从 datasources 读取建表配置（不是 jpa.default）
-    schema-generate: ${SCHEMA_GENERATE:create-drop}   # 生产用 none + Flyway
+    schema-generate: ${SCHEMA_GENERATE:create-drop}   # 本地 H2 用 create-drop；生产由 application-aws.yml 设为 none + Flyway
     dialect: ${DB_DIALECT:H2}
     # 生产：Aurora Serverless v2 + RDS Proxy，走 IAM 认证
     # url: jdbc:postgresql://shop-proxy.proxy-xxxx.rds.amazonaws.com:5432/shop
+
+# Flyway 数据库迁移：本地 H2 默认关闭（仍由 Micronaut Data create-drop + LocalSchemaInitializer 建表）；
+# 生产/AWS 与 PostgreSQL 集成测试启用，执行 classpath:db/migration/V*__*.sql。
+flyway:
+  enabled: ${FLYWAY_ENABLED:false}
+  datasources:
+    default:
+      enabled: ${FLYWAY_ENABLED:false}
+      locations: classpath:db/migration
+      # 存量库已有业务表但无历史表时，先以版本 0 建立基线，再幂等执行 V1（IF NOT EXISTS）。
+      baseline-on-migrate: true
+      baseline-version: '0'
 
 shop:
   inventory:

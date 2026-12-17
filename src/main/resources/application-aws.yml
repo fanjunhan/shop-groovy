@@ -1,5 +1,20 @@
 # 生产（AWS）配置片段：`MICRONAUT_ENVIRONMENTS=aws` 时生效。
 # 本机/测试不加载本文件，默认走 H2 + InMemoryEventBus。
+datasources:
+  default:
+    # 生产不自动建表/删表：schema 完全由 Flyway 管理，避免重启误清库。
+    schema-generate: ${SCHEMA_GENERATE:none}
+    dialect: POSTGRES
+
+flyway:
+  enabled: true
+  datasources:
+    default:
+      enabled: true
+      locations: classpath:db/migration
+      baseline-on-migrate: true
+      baseline-version: '0'
+
 micronaut:
   aws:
     region: ${AWS_REGION:cn-north-1}      # 海外区如 us-east-1；国内区按实际填

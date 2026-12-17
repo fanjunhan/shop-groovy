@@ -6,7 +6,7 @@ import io.micronaut.data.jdbc.annotation.JdbcRepository
 import io.micronaut.data.model.query.builder.sql.Dialect
 import io.micronaut.data.repository.CrudRepository
 
-@JdbcRepository(dialect = Dialect.H2)
+@JdbcRepository(dialect = Dialect.ANSI)
 interface ProductRepository extends CrudRepository<Product, Long> {
 
     /** 所有读都带 tenantId 打头，杜绝跨租户读取。 */

@@ -1,0 +1,265 @@
+package com.acme.shop
+
+import com.acme.shop.domain.OutboxEvent
+import com.acme.shop.error.ApiException
+import com.acme.shop.event.DefaultDomainEventBus
+import com.acme.shop.event.DomainEventBus
+import com.acme.shop.event.EventTypeRegistry
+import com.acme.shop.event.OrderPlaced
+import com.acme.shop.repo.OrderRepository
+import com.acme.shop.repo.OutboxRepository
+import com.acme.shop.service.CartService
+import com.acme.shop.service.CatalogService
+import com.acme.shop.service.InventoryService
+import com.acme.shop.service.OrderService
+import com.acme.shop.service.outbox.LocalOutboxRelay
+import com.acme.shop.tenancy.TenantContext
+import io.micronaut.context.ApplicationContext
+import io.micronaut.data.connection.ConnectionOperations
+import org.testcontainers.DockerClientFactory
+import org.testcontainers.containers.PostgreSQLContainer
+import spock.lang.Requires
+import spock.lang.Specification
+
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * 真实 PostgreSQL 集成验证：
+ * - Flyway V1 在 PostgreSQL 上建表成功（schema-generate=none）
+ * - 部分唯一索引等 PostgreSQL 专属语义
+ * - 订单幂等与库存条件扣减在并发下不超卖
+ * - outbox SKIP LOCKED / 认领投递在并发下不重复
+ *
+ * 优先使用 Docker + Testcontainers(postgres:16-alpine)；
+ * 如果 Docker 不可用，可通过环境变量 TEST_PG_JDBC_URL / TEST_PG_USER / TEST_PG_PASSWORD
+ * 连接已有 PostgreSQL（本地验证/CI 特殊环境）；两者都不可用时自动跳过。
+ */
+@Requires({ PostgresIntegrationSpec.postgresTestAvailable() })
+class PostgresIntegrationSpec extends Specification {
+
+    static final String EXTERNAL_URL = System.getenv('TEST_PG_JDBC_URL')
+    /** 同一外部库重复运行时隔离测试数据，避免租户/SKU/幂等键冲突。 */
+    static final String RUN_ID = UUID.randomUUID().toString().take(8)
+
+    static PostgreSQLContainer<?> container
+    static ApplicationContext ctx
+
+    static boolean postgresTestAvailable() {
+        if (EXTERNAL_URL) return true
+        try {
+            return DockerClientFactory.instance().isDockerAvailable()
+        } catch (Throwable ignored) {
+            return false
+        }
+    }
+
+    def setupSpec() {
+        String url
+        String user
+        String password
+        if (EXTERNAL_URL) {
+            url = EXTERNAL_URL
+            user = System.getenv('TEST_PG_USER') ?: 'postgres'
+            password = System.getenv('TEST_PG_PASSWORD') ?: ''
+        } else {
+            container = new PostgreSQLContainer<>('postgres:16-alpine')
+                    .withDatabaseName('shop_test')
+                    .withUsername('shop')
+                    .withPassword('shop')
+            container.start()
+            url = container.jdbcUrl
+            user = container.username
+            password = container.password
+        }
+
+        ctx = ApplicationContext.run([
+                'micronaut.server.port'                     : -1,
+                'datasources.default.url'                   : url,
+                'datasources.default.username'              : user,
+                'datasources.default.password'              : password,
+                'datasources.default.driver-class-name'     : 'org.postgresql.Driver',
+                'datasources.default.dialect'               : 'POSTGRES',
+                'datasources.default.schema-generate'       : 'none',
+                'flyway.enabled'                            : 'true',
+                'flyway.datasources.default.enabled'        : 'true',
+                'flyway.datasources.default.locations'      : 'classpath:db/migration',
+                'flyway.datasources.default.baseline-on-migrate': 'true',
+                'flyway.datasources.default.baseline-version': '0',
+                'shop.cart.backend'                         : 'jdbc',
+                'shop.idempotency.backend'                  : 'jdbc',
+                'shop.idempotency.sweep-enabled'            : 'false',
+                'shop.events.backend'                       : 'memory',
+                'shop.events.sqs.enabled'                   : 'false',
+                'shop.outbox.relay.enabled'                 : 'false',
+                'shop.payment.jobs.enabled'                 : 'false',
+                'shop.reconciliation.enabled'               : 'false'
+        ] as Map<String, Object>, 'test')
+    }
+
+    def cleanupSpec() {
+        ctx?.close()
+        container?.stop()
+    }
+
+    private TenantContext tenantContext() { ctx.getBean(TenantContext) }
+
+    private Map setupTenant(String tenant, int stock) {
+        CatalogService catalog = ctx.getBean(CatalogService)
+        InventoryService inventory = ctx.getBean(InventoryService)
+        tenantContext().runAs(tenant) {
+            def p = catalog.create("SKU-${tenant}", "PG Item ${tenant}", 9900L)
+            inventory.seed(tenant, p.id, stock)
+            [product: p]
+        }
+    }
+
+    def 'Flyway V1 在 PostgreSQL 上创建全部业务表并记录成功'() {
+        given:
+        ConnectionOperations connOps = ctx.getBean(ConnectionOperations)
+        List<String> tables = []
+        List<Map> history = []
+        connOps.executeRead { status ->
+            def c = status.connection
+            c.createStatement().withCloseable { st ->
+                st.executeQuery("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")
+                        .withCloseable { rs -> while (rs.next()) tables << rs.getString(1) }
+                st.executeQuery('SELECT version, success FROM flyway_schema_history ORDER BY installed_rank')
+                        .withCloseable { rs ->
+                            while (rs.next()) history << [version: rs.getString(1), success: rs.getBoolean(2)]
+                        }
+            }
+        }
+
+        expect:
+        history.any { it.version == '1' && it.success == true }
+        tables.containsAll([
+                'product', 'inventory_item', 'shop_order', 'order_item', 'cart_item',
+                'stock_reservation', 'idempotency_record', 'outbox_event',
+                'shop_payment', 'payment_callback_receipt', 'payment_ledger',
+                'tenant_user', 'event_consume_record'
+        ])
+    }
+
+    def 'PostgreSQL 部分唯一索引 uk_payment_order_active 生效'() {
+        given:
+        ConnectionOperations connOps = ctx.getBean(ConnectionOperations)
+        String indexDef = null
+        connOps.executeRead { status ->
+            def c = status.connection
+            c.prepareStatement("SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'uk_payment_order_active'")
+                    .withCloseable { ps ->
+                        ps.executeQuery().withCloseable { rs ->
+                            if (rs.next()) indexDef = rs.getString(1)
+                        }
+                    }
+        }
+
+        expect:
+        indexDef != null
+        indexDef.contains('UNIQUE')
+        indexDef.contains('WHERE')
+        indexDef.contains('PENDING')
+    }
+
+    def 'PostgreSQL 上订单幂等回放且库存只扣一次'() {
+        given:
+        String tenant = "pg-order-${RUN_ID}"
+        def p = setupTenant(tenant, 100).product
+        CartService cart = ctx.getBean(CartService)
+        OrderService orders = ctx.getBean(OrderService)
+        OrderRepository orderRepo = ctx.getBean(OrderRepository)
+        InventoryService inventory = ctx.getBean(InventoryService)
+
+        when:
+        def r1 = tenantContext().runAs(tenant) {
+            cart.addItem(tenant, 'c1', p.sku, 2)
+            orders.create(tenant, 'c1', 'pg-idem-1')
+        }
+        def r2 = tenantContext().runAs(tenant) { orders.create(tenant, 'c1', 'pg-idem-1') }
+
+        then:
+        r1.orderNo != null
+        r1.payNo != null
+        r2.idempotentReplay
+        r2.orderNo == r1.orderNo
+        tenantContext().runAs(tenant) { inventory.available(p.id) } == 98
+        orderRepo.findByTenantIdAndOrderNo(tenant, r1.orderNo).get().status.name() == 'PENDING_STOCK'
+    }
+
+    def 'PostgreSQL 并发下单不超卖：30 库存、20 个并发各买 3 件只成功 10 单'() {
+        given:
+        String tenant = "pg-stock-${RUN_ID}"
+        def p = setupTenant(tenant, 30).product
+        CartService cart = ctx.getBean(CartService)
+        OrderService orders = ctx.getBean(OrderService)
+        InventoryService inventory = ctx.getBean(InventoryService)
+
+        int threads = 20
+        CountDownLatch gate = new CountDownLatch(1)
+        def pool = Executors.newFixedThreadPool(threads)
+        List<Callable<String>> tasks = (1..threads).collect { int i ->
+            {
+                gate.await()
+                try {
+                    tenantContext().runAs(tenant) {
+                        cart.addItem(tenant, "c${i}", p.sku, 3)
+                        orders.create(tenant, "c${i}", "pg-conc-${i}")
+                    }
+                    return 'OK'
+                } catch (ApiException.Conflict e) {
+                    return e.code
+                }
+            } as Callable<String>
+        }
+
+        when:
+        def futures = tasks.collect { pool.submit(it) }
+        gate.countDown()
+        def results = futures.collect { it.get(90, TimeUnit.SECONDS) }
+        pool.shutdown()
+        int ok = results.count { it == 'OK' }
+        int conflict = results.count { it == 'INSUFFICIENT_STOCK' }
+
+        then:
+        ok == 10
+        conflict == 10
+        tenantContext().runAs(tenant) { inventory.available(p.id) } == 0
+    }
+
+    def 'PostgreSQL 上多线程 outbox 认领投递不重复不丢失'() {
+        given:
+        String tenant = "pg-outbox-${RUN_ID}"
+        EventTypeRegistry registry = ctx.getBean(EventTypeRegistry)
+        OutboxRepository outbox = ctx.getBean(OutboxRepository)
+        LocalOutboxRelay relay = ctx.getBean(LocalOutboxRelay)
+        DomainEventBus bus = ctx.getBean(DomainEventBus)
+        (bus as DefaultDomainEventBus).reset()
+
+        20.times { int i ->
+            def evt = new OrderPlaced(tenant, "PG-ORD-${i}", "c${i}", 1000L + i)
+            outbox.save(new OutboxEvent(tenant, 'ORDER', evt.orderNo, evt.type(), registry.toJson(evt)))
+        }
+
+        CountDownLatch gate = new CountDownLatch(1)
+        def pool = Executors.newFixedThreadPool(2)
+        def f1 = pool.submit({ gate.await(); relay.drain(100) } as Callable<Integer>)
+        def f2 = pool.submit({ gate.await(); relay.drain(100) } as Callable<Integer>)
+
+        when:
+        gate.countDown()
+        def counts = [f1.get(90, TimeUnit.SECONDS), f2.get(90, TimeUnit.SECONDS)]
+        pool.shutdown()
+        def published = bus.published().findAll { it.type() == 'order.placed' && it.tenantId() == tenant }
+        def rows = outbox.findAll().findAll { it.tenantId == tenant }
+
+        then:
+        counts.sum() == 20
+        published.size() == 20
+        published.collect { it.eventId() }.toSet().size() == 20
+        rows.size() == 20
+        rows.every { it.status == OutboxEvent.Status.SENT }
+    }
+}

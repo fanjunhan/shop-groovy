@@ -89,7 +89,8 @@ class JdbcCartRepository implements CartRepository {
     private <T> T withConn(Closure<T> block) {
         Connection c = dataSource.connection
         try {
-            c.autoCommit = true
+            // 不要在这里改 autoCommit：若处于 @Transactional 内，连接由事务管理器持有，
+            // 改成 true 会让 SQL 立即提交并导致后续 rollback 失败。
             return block.call(c)
         } finally {
             c.close()
