@@ -1,11 +1,11 @@
-# micronaut-groovy-shop v3.4
+# micronaut-groovy-shop v3.5
 
-基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、对账、事务性发件箱、SQS 事件消费和 JWT 身份授权。
+基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、订单/支付单查询与取消、对账、事务性发件箱、SQS 事件消费和 JWT 身份授权。
 
 当前代码已在 Windows / JDK 25 下完成构建和 HTTP 链路验证：
 
 ```text
-10 个 Spock Suite，89 个测试（默认 H2 84 个通过；5 个 PostgreSQL 集成测试在 Docker/外部 PostgreSQL 可用时执行）
+11 个 Spock Suite，95 个测试（默认 H2 89 个通过；6 个 PostgreSQL 集成测试在 Docker/外部 PostgreSQL 可用时执行）
 ```
 
 ## 核心能力
@@ -22,6 +22,7 @@
 | 事件消费闭环 | `SqsEventConsumer` + `EventDispatcher` + 消费去重 + DLQ | 至少一次投递下的重复消费、失败重试与毒消息隔离 |
 | 数据库迁移与方言兼容 | Flyway `V1__baseline.sql` + Repository `Dialect.ANSI` | 生产 PostgreSQL 自动迁移；H2 与 PostgreSQL 共用一套双引号 SQL |
 | 订单与对账 | `PENDING_STOCK` + `StockReservation` + `OrderReconciliationJob` | 进程崩溃后留下已扣库存的孤儿订单 |
+| 订单/支付单查询与取消 | `OrderController` + `OrderQueryService` + `PaymentService.list` | 用户侧订单列表/详情/取消与支付单列表，按 JWT 归属过滤并分页（ADMIN 可代查全部） |
 | 支付域 | `PaymentService` + 渠道路由 + 回调回执 + 资金台账 | 重复回调、金额不符、回调丢失、重复退款与失败重试 |
 | 指标降基数 | `ObservabilitySupport` | 避免把 tenantId 作为全局指标维度导致 CloudWatch 费用膨胀 |
 
@@ -197,6 +198,8 @@ curl.exe http://localhost:8080/api/catalog -H "X-Tenant-Id: acme-corp"
 | `/admin/**` | 有效 JWT 且 `role=ADMIN`；开发头模式视为本地 ADMIN |
 | `/api/cart/**`、`/api/cart/{customerId}/orders` | 普通用户的路径 `customerId` 必须等于 JWT `user_id`，否则 403；ADMIN 可代操作任意客户 |
 | `/api/payments/{payNo}/**` | 普通用户只能查询/操作自己名下的支付单；ADMIN 可查看本租户任意支付单 |
+| `GET /api/orders`、`GET /api/payments` | 普通用户固定只查自己的 `customerId`，传他人 `customerId` 返回 403；ADMIN 可按 `customerId` 过滤，不传则查本租户全部 |
+| `GET /api/orders/{orderNo}`、`POST /api/orders/{orderNo}/cancel` | 按订单实际归属校验：普通用户只能访问/取消自己的订单，ADMIN 可代查/代取消 |
 | `POST /api/catalog`、`POST /api/inventory/{id}/seed` | 仅 ADMIN 可调用 |
 
 JWT 使用 HS256，claims 包含 `iss=shop-groovy`、`exp`、`tenant_id`、`user_id`、`username` 和 `role`。验签失败、过期、缺少必要 claims 或签发者不正确均返回 `401`；普通用户访问管理端点返回 `403`。
@@ -231,6 +234,10 @@ JWT 使用 HS256，claims 包含 `iss=shop-groovy`、`exp`、`tenant_id`、`user
 | POST | `/api/cart/{customerId}/items` | 加购，body：`{"sku":"SKU-001","qty":2}` |
 | PUT | `/api/cart/{customerId}/items/{productId}?qty=3` | 修改数量 |
 | POST | `/api/cart/{customerId}/orders` | 下单，body 含 `customerId`、`idempotencyKey` |
+| GET | `/api/orders?customerId=&page=0&size=20` | 订单列表（分页，`size` 最大 100；普通用户强制查自己，ADMIN 可查全部/按客户过滤） |
+| GET | `/api/orders/{orderNo}` | 订单详情（含订单项明细，校验归属） |
+| POST | `/api/orders/{orderNo}/cancel?reason=USER_CANCEL` | 取消订单（校验归属，关闭支付单、释放库存、写取消事件；重复取消 409） |
+| GET | `/api/payments?customerId=&page=0&size=20` | 支付单列表（分页，`size` 最大 100；归属规则同订单列表） |
 | GET | `/api/payments/{payNo}` | 查询支付单 |
 | POST | `/api/payments/{payNo}/charge` | 预下单 / 获取唤起凭据 |
 | POST | `/api/payments/{payNo}/backfill` | 主动向渠道查单并回填 |
@@ -280,9 +287,10 @@ X-Mock-Sign = sha256Hex(rawBody + "|mock-secret")
 | `OrderReconciliationJobSpec` | 孤儿订单回补、重复/并发对账只释放一次、宽限期、租户隔离、取消与并发取消 |
 | `PaymentFlowSpec` | 下单不直接 PAID、回调幂等、金额不符与伪造签名拒绝、查单回填、关单、重试、跨租户隔离 |
 | `IdentityScopeSpec` | 普通用户购物车/订单越权 403、ADMIN 代操作、支付单归属校验、回调按 payNo 反查租户、商品/库存写操作仅 ADMIN |
+| `OrderQuerySpec` | 订单列表归属过滤与分页、订单详情与订单项、跨用户 403/不存在 404、用户与 ADMIN 取消（关支付单/释放库存/重复取消 409/超长原因 400）、支付单列表归属与 ADMIN 过滤 |
 | `EventConsumerSpec` | EventBridge envelope / 直投 JSON 解析、重复事件幂等跳过、租户隔离、非法消息抛错 |
 | `SqsEventConsumerSpec` | 成功才 ack 删除、失败保留给重投/DLQ、长轮询异常处理、配置校验 |
-| `PostgresIntegrationSpec` | 真实 PostgreSQL：Flyway V1 建表与历史记录、部分唯一索引、订单幂等、并发下单不超卖、多线程 outbox 认领不重复不丢失 |
+| `PostgresIntegrationSpec` | 真实 PostgreSQL：Flyway V1 建表与历史记录、部分唯一索引、订单幂等、并发下单不超卖、多线程 outbox 认领不重复不丢失、订单/支付单分页查询与取消 |
 
 默认测试使用 H2 内存库（`MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE`），Repository 统一使用 `Dialect.ANSI`，生成的双引号小写标识符同时兼容 H2 与 PostgreSQL。
 
@@ -357,7 +365,8 @@ $env:TEST_PG_PASSWORD = 'your-password'
 
 ## 当前已知边界
 
-- 购物车/订单路径中的 `customerId` 已强制等于当前 JWT `user_id`（ADMIN 例外），但订单详情查询等只读接口尚未提供；演示种子用户 `customer` 的 JWT `user_id` 为 `2`，调用时路径需使用 `2` 或改用 ADMIN 联调。
+- 购物车/订单路径中的 `customerId` 已强制等于当前 JWT `user_id`（ADMIN 例外）；演示种子用户 `customer` 的 JWT `user_id` 为 `2`，调用时路径需使用 `2` 或改用 ADMIN 联调。
+- 订单/支付单列表当前仅支持分页，暂不支持按状态、时间范围筛选；取消原因长度上限 64 个字符。
 - JWT 当前只有 access token，没有 refresh token、吊销列表或用户实时状态复核；禁用用户后，已签发 token 在过期前仍有效。
 - 支付回调已按 `payNo` 反查唯一租户；若历史数据出现跨租户同号，回调会被拒绝（`PAYMENT_TENANT_AMBIGUOUS`），需人工排查。
 - 本地 JDBC 购物车按“租户 + 客户 + 商品”存储；DynamoDB 购物车的同一商品数量使用原子 ADD，不同商品仍需注意整项覆盖语义。

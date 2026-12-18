@@ -28,6 +28,26 @@ interface PaymentRepository extends CrudRepository<Payment, Long> {
 
     List<Payment> findByTenantIdAndOrderIdOrderByIdDesc(String tenantId, Long orderId)
 
+    /** 用户支付单分页。 */
+    @Query('''SELECT * FROM shop_payment
+              WHERE tenant_id = :tenantId AND customer_id = :customerId
+              ORDER BY id DESC
+              LIMIT :limit OFFSET :offset''')
+    List<Payment> findPageByCustomer(String tenantId, String customerId, int limit, int offset)
+
+    @Query('SELECT COUNT(*) FROM shop_payment WHERE tenant_id = :tenantId AND customer_id = :customerId')
+    long countByTenantIdAndCustomerId(String tenantId, String customerId)
+
+    /** ADMIN 查看本租户全部支付单分页。 */
+    @Query('''SELECT * FROM shop_payment
+              WHERE tenant_id = :tenantId
+              ORDER BY id DESC
+              LIMIT :limit OFFSET :offset''')
+    List<Payment> findPageByTenant(String tenantId, int limit, int offset)
+
+    @Query('SELECT COUNT(*) FROM shop_payment WHERE tenant_id = :tenantId')
+    long countByTenantId(String tenantId)
+
     /** 订单当前是否有可支付的单。业务规则：只允许一条 PENDING。 */
     @Query('''SELECT COUNT(*) FROM shop_payment
               WHERE tenant_id = :tenantId AND order_id = :orderId AND status = 'PENDING' ''')

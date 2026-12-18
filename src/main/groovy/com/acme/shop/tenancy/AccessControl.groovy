@@ -2,6 +2,7 @@ package com.acme.shop.tenancy
 
 import com.acme.shop.error.ApiException
 import groovy.transform.CompileStatic
+import io.micronaut.core.annotation.Nullable
 import jakarta.inject.Singleton
 
 /**
@@ -56,6 +57,25 @@ class AccessControl {
         }
         if (!requested || requested != user.userId) {
             throw new ApiException.Forbidden('仅允许访问当前登录客户的数据', 'CUSTOMER_SCOPE_FORBIDDEN')
+        }
+        user.userId
+    }
+
+    /**
+     * 解析列表查询的客户过滤条件。
+     * <ul>
+     *   <li>普通用户：忽略/校验请求参数，强制只查自己的 user_id；传入他人 customerId 返回 403；</li>
+     *   <li>ADMIN：传入 customerId 查指定客户，未传（null/空）返回 null 表示查本租户全部。</li>
+     * </ul>
+     */
+    @Nullable
+    String resolveCustomerScope(@Nullable String requested) {
+        def user = requireUser()
+        if (user.role == 'ADMIN') {
+            return requested?.trim() ? requested.trim() : null
+        }
+        if (requested && requested != user.userId) {
+            throw new ApiException.Forbidden('仅允许查询当前登录客户的数据', 'CUSTOMER_SCOPE_FORBIDDEN')
         }
         user.userId
     }

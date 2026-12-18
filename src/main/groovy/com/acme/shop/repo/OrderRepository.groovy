@@ -34,6 +34,26 @@ interface OrderRepository extends CrudRepository<Order, Long> {
 
     List<Order> findByTenantIdAndCustomerIdOrderByCreatedAtDesc(String tenantId, String customerId)
 
+    /** 用户订单分页（按创建时间、主键倒序，保证分页稳定）。 */
+    @Query('''SELECT * FROM shop_order
+              WHERE tenant_id = :tenantId AND customer_id = :customerId
+              ORDER BY created_at DESC, id DESC
+              LIMIT :limit OFFSET :offset''')
+    List<Order> findPageByCustomer(String tenantId, String customerId, int limit, int offset)
+
+    @Query('SELECT COUNT(*) FROM shop_order WHERE tenant_id = :tenantId AND customer_id = :customerId')
+    long countByTenantIdAndCustomerId(String tenantId, String customerId)
+
+    /** ADMIN 查看本租户全部订单分页。 */
+    @Query('''SELECT * FROM shop_order
+              WHERE tenant_id = :tenantId
+              ORDER BY created_at DESC, id DESC
+              LIMIT :limit OFFSET :offset''')
+    List<Order> findPageByTenant(String tenantId, int limit, int offset)
+
+    @Query('SELECT COUNT(*) FROM shop_order WHERE tenant_id = :tenantId')
+    long countByTenantId(String tenantId)
+
     /** 幂等兜底：同 tenant + 同 key 只插一次，靠唯一索引 uk_order_tenant_idem 挡住。 */
     boolean existsByTenantIdAndIdempotencyKey(String tenantId, String idempotencyKey)
 

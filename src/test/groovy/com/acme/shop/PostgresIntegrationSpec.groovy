@@ -262,4 +262,46 @@ class PostgresIntegrationSpec extends Specification {
         rows.size() == 20
         rows.every { it.status == OutboxEvent.Status.SENT }
     }
+
+    def 'PostgreSQL 上订单/支付单分页查询与取消正常'() {
+        given:
+        String tenant = "pg-query-${RUN_ID}"
+        def p = setupTenant(tenant, 100).product
+        CartService cart = ctx.getBean(CartService)
+        OrderService orders = ctx.getBean(OrderService)
+        com.acme.shop.service.OrderQueryService orderQuery = ctx.getBean(com.acme.shop.service.OrderQueryService)
+        com.acme.shop.payment.PaymentService payments = ctx.getBean(com.acme.shop.payment.PaymentService)
+
+        def o1 = tenantContext().runAs(tenant) {
+            cart.addItem(tenant, 'c1', p.sku, 1)
+            orders.create(tenant, 'c1', 'pg-q-1')
+        }
+        def o2 = tenantContext().runAs(tenant) {
+            cart.addItem(tenant, 'c1', p.sku, 2)
+            orders.create(tenant, 'c1', 'pg-q-2')
+        }
+
+        when:
+        def page0 = tenantContext().runAs(tenant) { orderQuery.list(tenant, 'c1', 0, 1) }
+        def page1 = tenantContext().runAs(tenant) { orderQuery.list(tenant, 'c1', 1, 1) }
+        def all = tenantContext().runAs(tenant) { orderQuery.list(tenant, null, 0, 20) }
+        def detail = tenantContext().runAs(tenant) { orderQuery.detail(tenant, o1.orderNo) }
+        def payPage = tenantContext().runAs(tenant) { payments.list(tenant, 'c1', 0, 10) }
+        def cancelled = tenantContext().runAs(tenant) { orders.cancel(tenant, o1.orderNo, 'USER_CANCEL') }
+
+        then:
+        page0.total == 2
+        page0.items.size() == 1
+        page0.items[0].orderNo == o2.orderNo
+        page1.total == 2
+        page1.items.size() == 1
+        page1.items[0].orderNo == o1.orderNo
+        all.total == 2
+        detail.items.size() == 1
+        detail.items[0].qty == 1
+        payPage.total == 2
+        (payPage.items*.orderNo as List).containsAll([o1.orderNo, o2.orderNo])
+        cancelled.status == 'CANCELLED'
+        tenantContext().runAs(tenant) { orderQuery.detail(tenant, o1.orderNo).status == 'CANCELLED' }
+    }
 }

@@ -1,6 +1,8 @@
 package com.acme.shop.payment
 
 import com.acme.shop.domain.Order
+import com.acme.shop.dto.Page
+import com.acme.shop.dto.PaymentView
 import com.acme.shop.error.ApiException
 import com.acme.shop.event.OrderPlaced
 import com.acme.shop.payment.channel.CallbackResult
@@ -404,6 +406,21 @@ class PaymentService {
 
     List<Payment> listByOrder(String tenantId, Long orderId) {
         payments.findByTenantIdAndOrderIdOrderByIdDesc(tenantId, orderId)
+    }
+
+    /** 支付单分页查询。customerId 为空表示 ADMIN 查看本租户全部。 */
+    Page<PaymentView> list(String tenantId, @io.micronaut.core.annotation.Nullable String customerId,
+                           int page, int size) {
+        int p = Math.max(0, page)
+        int s = Math.min(Math.max(1, size), 100)
+        int offset = p * s
+        long total = customerId
+                ? payments.countByTenantIdAndCustomerId(tenantId, customerId)
+                : payments.countByTenantId(tenantId)
+        List<Payment> rows = total == 0 ? [] : (customerId
+                ? payments.findPageByCustomer(tenantId, customerId, s, offset)
+                : payments.findPageByTenant(tenantId, s, offset))
+        Page.of(rows.collect { PaymentView.of(it) }, p, s, total)
     }
 
     List<PaymentLedger> ledgerOf(String tenantId, Long paymentId) {

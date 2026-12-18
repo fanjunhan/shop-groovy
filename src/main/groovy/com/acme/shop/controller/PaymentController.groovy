@@ -3,6 +3,7 @@ package com.acme.shop.controller
 import com.acme.shop.dto.ChargeRequest
 import com.acme.shop.dto.ChargeView
 import com.acme.shop.dto.CallbackAck
+import com.acme.shop.dto.Page
 import com.acme.shop.dto.PaymentView
 import com.acme.shop.dto.RetryPaymentRequest
 import com.acme.shop.error.ApiException
@@ -13,6 +14,7 @@ import com.acme.shop.payment.channel.ChargeResult
 import com.acme.shop.tenancy.AccessControl
 import com.acme.shop.tenancy.TenantContext
 import groovy.transform.CompileStatic
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.http.HttpRequest
 import io.micronaut.http.HttpResponse
 import io.micronaut.http.annotation.Body
@@ -21,7 +23,10 @@ import io.micronaut.http.annotation.Get
 import io.micronaut.http.annotation.Header
 import io.micronaut.http.annotation.PathVariable
 import io.micronaut.http.annotation.Post
+import io.micronaut.http.annotation.QueryValue
 import io.micronaut.validation.Validated
+import jakarta.validation.constraints.Max
+import jakarta.validation.constraints.Min
 import org.slf4j.LoggerFactory
 
 /**
@@ -49,6 +54,16 @@ class PaymentController {
         this.router = router
         this.tenantContext = tenantContext
         this.access = access
+    }
+
+    /** 支付单列表：普通用户固定查自己；ADMIN 可按 customerId 过滤或查看租户全部。 */
+    @Get
+    Page<PaymentView> list(@QueryValue @Nullable String customerId,
+                           @QueryValue(defaultValue = '0') @Min(0L) Integer page,
+                           @QueryValue(defaultValue = '20') @Min(1L) @Max(100L) Integer size) {
+        String tenant = tenantContext.require()
+        String scope = access.resolveCustomerScope(customerId)
+        payments.list(tenant, scope, page ?: 0, size ?: 20)
     }
 
     /** 查询支付单。普通用户只能查看自己的支付单，ADMIN 可查看本租户任意支付单。 */

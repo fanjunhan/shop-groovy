@@ -8,6 +8,7 @@ import io.micronaut.data.annotation.MappedEntity
 import io.micronaut.data.annotation.MappedProperty
 
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 
 /**
  * 事务性发件箱（修复项 2）。
@@ -56,8 +57,12 @@ class OutboxEvent {
     @MappedProperty('attempts')
     int attempts = 0
 
+    /**
+     * 截断到微秒：H2 TIMESTAMP(6) 对纳秒部分四舍五入，若向上进位会让刚写入的事件
+     * 在紧接着的 drain 中大于 Instant.now()，被误判为“未到重试时间”而漏投。
+     */
     @MappedProperty('next_attempt_at')
-    Instant nextAttemptAt = Instant.now()
+    Instant nextAttemptAt = Instant.now().truncatedTo(ChronoUnit.MICROS)
 
     @MappedProperty('claimed_by')
     @Nullable
@@ -72,7 +77,7 @@ class OutboxEvent {
     String lastError
 
     @MappedProperty('created_at')
-    Instant createdAt = Instant.now()
+    Instant createdAt = Instant.now().truncatedTo(ChronoUnit.MICROS)
 
     OutboxEvent() {}
 
