@@ -1,11 +1,11 @@
-# micronaut-groovy-shop v4.1
+# micronaut-groovy-shop v4.2
 
-基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、订单/支付单/退款单查询与取消、售后退款、对账、事务性发件箱、SQS 事件消费、操作审计日志、管理端 RBAC 和 JWT 身份授权（refresh token 轮换 / 登出与禁用即时失效）。
+基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、订单/支付单/退款单查询与取消、售后退款、对账、事务性发件箱、SQS 事件消费、操作审计日志、管理端 RBAC、登录失败限流和 JWT 身份授权（refresh token 轮换 / 登出与禁用即时失效）。
 
 当前代码已在 Windows / JDK 25 下完成构建和 HTTP 链路验证：
 
 ```text
-16 个 Spock Suite，123 个测试（默认 H2 114 个通过；9 个 PostgreSQL 集成测试在 Docker/外部 PostgreSQL 可用时执行）
+18 个 Spock Suite，131 个测试（默认 H2 122 个通过；9 个 PostgreSQL 集成测试在 Docker/外部 PostgreSQL 可用时执行）
 ```
 
 ## 核心能力
@@ -15,6 +15,7 @@
 | 租户登录与会话 | `AuthService` + Nimbus HS256 JWT + BCrypt + `refresh_token` | 登录签发 access + refresh token；refresh 轮换与复用检测（吊销整族）；登出/禁用通过 `token_version` 让 access token 即时失效 |
 | 请求鉴权 | `TenantFilter` + `TenantContext` + `UserContext` | 注入租户/用户上下文、traceId、MDC 和租户并发限制 |
 | 管理端 RBAC | `AccessControl` + `TenantFilter` | `/admin/**` 按角色细分：`ADMIN` 全部；`OPERATOR` 发件箱读写/重放（不可看审计）；`AUDITOR` 发件箱只读 + 审计查询（不可重放）；`CUSTOMER` 403 |
+| 登录失败限流与失败审计 | `AuthRateLimiter` + `AuthService` | 按 `tenantId\|username` 滑动窗口统计失败次数（默认 5 次/60 秒），超限返回 429 `LOGIN_RATE_LIMITED`；成功登录清零计数；密码错误/用户不存在或禁用/被限流均写入审计日志 |
 | 身份与资源授权 | `AccessControl` + JWT `user_id` | 普通用户只能访问自己的购物车、订单和支付单；ADMIN 可代操作；商品/库存写操作仅 ADMIN |
 | 支付回调安全 | 渠道验签 + `payNo` 租户反查 | 不信任可伪造的 `X-Tenant-Id`，回调按支付单号唯一解析租户后入账 |
 | 幂等下单 | `IdempotencyService` + JDBC / DynamoDB store | 同 key 并发提交导致重复下单、重复扣库存 |
@@ -241,7 +242,7 @@ refresh token 为 32 字节随机串（库内仅存 SHA-256 哈希），每次�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/auth/login` | 登录并获取 JWT access token + refresh token |
+| POST | `/api/auth/login` | 登录并获取 JWT access token + refresh token；同一租户+用户名窗口内连续失败达到上限（默认 5 次/60 秒，`shop.auth.rate-limit.*` / `AUTH_LOGIN_MAX_ATTEMPTS` / `AUTH_LOGIN_WINDOW_SECONDS` 可调）返回 429 `LOGIN_RATE_LIMITED` |
 | POST | `/api/auth/refresh` | 用 refresh token 刷新并轮换令牌 |
 | POST | `/api/auth/logout` | 登出（旧 access/refresh token 立即失效） |
 | POST | `/api/auth/ping` | 公开探针 |
@@ -279,7 +280,7 @@ refresh token 为 32 字节随机串（库内仅存 SHA-256 哈希），每次�
 
 `/admin/outbox/{id}`、`/replay` 等路径需替换 `{id}` 为实际事件 ID。审计日志记录 JWT 中的用户，不信任 `X-Admin-User`。
 
-审计动作：`AUTH_LOGIN_SUCCESS`、`AUTH_LOGOUT`、`AUTH_REFRESH_REUSE_DETECTED`、`ORDER_CANCELLED`、`REFUND_CREATED`、`OUTBOX_REPLAY`、`OUTBOX_REPLAY_ALL`。
+审计动作：`AUTH_LOGIN_SUCCESS`、`AUTH_LOGIN_FAILED`、`AUTH_LOGIN_RATE_LIMITED`、`AUTH_LOGOUT`、`AUTH_REFRESH_REUSE_DETECTED`、`ORDER_CANCELLED`、`REFUND_CREATED`、`OUTBOX_REPLAY`、`OUTBOX_REPLAY_ALL`。
 
 ### MOCK 回调
 
@@ -324,6 +325,8 @@ X-Mock-Sign = sha256Hex(rawBody + "|mock-secret")
 | `PostgresIntegrationSpec` | 真实 PostgreSQL：Flyway V1~V6 迁移与历史记录、部分唯一索引、订单幂等、并发下单不超卖、多线程 outbox 认领不重复不丢失、订单/支付单/退款单分页查询与筛选、取消、全额退款回补库存与悬挂退款补偿收敛、refresh token 轮换/复用吊销/登出版本号、审计日志写入与筛选查询 |
 | `AuditLogSpec` | 登录成功/登出/refresh token 复用写入审计日志、仅 ADMIN/AUDITOR 可查询（普通用户 403）、订单取消与发件箱重放审计、筛选/详情/400/404 |
 | `AdminRbacSpec` | `AUDITOR` 只读发件箱与审计日志但重放 403；`OPERATOR` 可重放发件箱且审计记录角色为 OPERATOR、查审计 403；`CUSTOMER` 访问管理端点全部 403 |
+| `AuthRateLimiterSpec` | 滑动窗口限流：达到上限返回等待秒数、上限前放行、窗口滑动过期恢复、reset 清零、并发记录计数不丢、非法窗口/上限直接放行 |
+| `AuthRateLimitSpec` | HTTP 端到端：连续 5 次失败后第 6 次（即使密码正确）返回 429；成功登录清零后重新累计；未知用户同样受限；`AUTH_LOGIN_FAILED`/`AUTH_LOGIN_RATE_LIMITED` 审计可查 |
 
 默认测试使用 H2 内存库（`MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE`），Repository 统一使用 `Dialect.ANSI`，生成的双引号小写标识符同时兼容 H2 与 PostgreSQL。
 
@@ -410,6 +413,7 @@ $env:TEST_PG_PASSWORD = 'your-password'
 - 本地 JDBC 购物车按“租户 + 客户 + 商品”存储；DynamoDB 购物车的同一商品数量使用原子 ADD，不同商品仍需注意整项覆盖语义。
 - 事件消费闭环已实现：`OutboxRelay → EventBridge → SQS → SqsEventConsumer → EventDispatcher → OrderPlacedConsumer`，消费幂等支持 JDBC（本地/测试）和 DynamoDB（生产），失败消息不 ack 由队列重投并进入 DLQ。EventBridge 规则目标与 DLQ redrive policy 仍由部署侧 IaC 配置；当前只有 `order.placed` 处理器示例，其他事件类型需新增 `DomainEventHandler` 并注册。
 - DynamoDB 幂等存储的过期租约扫描使用全表扫描，仅适合低频场景；数据量增大后应改为 GSI 或分区扫描。
-- 管理端已按 `ADMIN` / `OPERATOR` / `AUDITOR` 做端点级 RBAC（发件箱只读、重放、审计查询分离），但尚无按资源/租户粒度的权限矩阵，商品/库存管理等写操作仍仅 `ADMIN`；审计日志写入为 best-effort（失败只记日志不阻断业务），登录失败、权限拒绝、管理端只读查询等事件尚未纳入审计；`audit_log` 暂未做历史归档/清理。
+- 管理端已按 `ADMIN` / `OPERATOR` / `AUDITOR` 做端点级 RBAC（发件箱只读、重放、审计查询分离），但尚无按资源/租户粒度的权限矩阵，商品/库存管理等写操作仍仅 `ADMIN`；审计日志写入为 best-effort（失败只记日志不阻断业务），权限拒绝、管理端只读查询等事件尚未纳入审计；`audit_log` 暂未做历史归档/清理。
+- 登录失败限流为单实例内存滑动窗口（按 `tenantId|username`，默认 5 次/60 秒），多实例部署时各实例独立计数，需配合网关或 Redis 做全局限制；refresh/其他接口尚未限流；失败达到上限会暂时锁定该用户名，属于防暴力破解与可用性的常规权衡。
 - 退款当前仅支持订单**全额退款**（不支持部分金额/部分商品退款），且只接受 `PAID` 订单；`FULFILLED` 订单退款、渠道退款异步回调对账、`ORDER_DEAD_NEEDS_REFUND` 场景自动退款尚未接入，仍需人工或后续扩展。`RefundReconciliationJob` 会定时扫描超过宽限期的 PENDING 退款单，按同一 `refundNo` 幂等重试渠道并完成订单/库存/台账/事件收尾（`shop.refund.recovery.*` 可调开关、宽限期、间隔与批量）。历史「取消 PAID 订单」接口不触发渠道退款，已支付订单退款请使用 `/api/orders/{orderNo}/refund`。
 - 退款库存回补针对 `COMMITTED` 预留执行 `COMMITTED→RELEASED` 并按桶回补；本地 H2 的 `cart_item`/`idempotency_record` 为原生 SQL 表，不随 `schema-generate=create-drop` 重建，跨 Spec 可能残留同 `customerId` 的购物车行（测试中需按客户清理）。

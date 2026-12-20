@@ -7,7 +7,8 @@ import io.micronaut.http.HttpStatus
 @CompileStatic
 sealed class ApiException extends RuntimeException permits
         ApiException.NotFound, ApiException.Conflict, ApiException.BadRequest, ApiException.PaymentRequired,
-        ApiException.Unauthorized, ApiException.Forbidden, ApiException.InternalServerError {
+        ApiException.Unauthorized, ApiException.Forbidden, ApiException.TooManyRequests,
+        ApiException.InternalServerError {
 
     final HttpStatus status
     final String code
@@ -42,6 +43,11 @@ sealed class ApiException extends RuntimeException permits
     /** 403 无权限：已认证但无权访问该资源（非本人租户 / 角色不够）。 */
     static final class Forbidden extends ApiException {
         Forbidden(String m, String c = 'FORBIDDEN') { super(m, HttpStatus.FORBIDDEN, c) }
+    }
+
+    /** 429 限流：请求过于频繁，稍后重试。 */
+    static final class TooManyRequests extends ApiException {
+        TooManyRequests(String m, String c = 'TOO_MANY_REQUESTS') { super(m, HttpStatus.TOO_MANY_REQUESTS, c) }
     }
 
     /** 500 内部错误：通常是不可恢复的基础设施失败。 */

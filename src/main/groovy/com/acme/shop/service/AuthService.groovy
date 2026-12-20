@@ -53,43 +53,73 @@ class AuthService {
     private final RefreshTokenRepository refreshTokens
     private final TransactionOperations transactionOperations
     private final AuditService audit
+    private final AuthRateLimiter rateLimiter
     private final String jwtSecret
     private final long accessTokenTtlSeconds
     private final long refreshTokenTtlSeconds
+    private final int loginMaxAttempts
+    private final long loginWindowSeconds
 
     AuthService(TenantUserRepository users,
                 RefreshTokenRepository refreshTokens,
                 TransactionOperations transactionOperations,
                 AuditService audit,
+                AuthRateLimiter rateLimiter,
                 @Value('${shop.auth.jwt-secret:local-dev-secret-change-me-32chars-minimum!!}') String jwtSecret,
                 @Value('${shop.auth.access-token-ttl:3600}') long accessTokenTtlSeconds,
-                @Value('${shop.auth.refresh-token-ttl:2592000}') long refreshTokenTtlSeconds) {
+                @Value('${shop.auth.refresh-token-ttl:2592000}') long refreshTokenTtlSeconds,
+                @Value('${shop.auth.rate-limit.login-max-attempts:5}') int loginMaxAttempts,
+                @Value('${shop.auth.rate-limit.login-window-seconds:60}') long loginWindowSeconds) {
         this.users = users
         this.refreshTokens = refreshTokens
         this.transactionOperations = transactionOperations
         this.audit = audit
+        this.rateLimiter = rateLimiter
         this.jwtSecret = jwtSecret
         this.accessTokenTtlSeconds = accessTokenTtlSeconds
         this.refreshTokenTtlSeconds = refreshTokenTtlSeconds
+        this.loginMaxAttempts = loginMaxAttempts
+        this.loginWindowSeconds = loginWindowSeconds
     }
 
-    /** 登录。成功返回 access token + refresh token；失败抛 Unauthorized（401）。 */
+    /**
+     * 登录。成功返回 access token + refresh token；失败抛 Unauthorized（401）。
+     * 同一租户+用户名在窗口内连续失败达到上限（默认 5 次/60 秒）后返回 429，成功登录清零失败计数。
+     */
     LoginResponse login(LoginRequest req) {
         if (!req.tenantId || !req.username || !req.password) {
             throw new ApiException.BadRequest('tenantId/username/password 必填', 'LOGIN_BAD_REQUEST')
         }
 
+        String rateKey = "${req.tenantId.take(64)}|${req.username.trim().toLowerCase(java.util.Locale.ROOT).take(128)}"
+        long nowMillis = System.currentTimeMillis()
+        long windowMillis = loginWindowSeconds * 1000L
+        long retryAfter = rateLimiter.retryAfterSeconds(rateKey, loginMaxAttempts, nowMillis, windowMillis)
+        if (retryAfter > 0) {
+            log.warn('login rate limited tenant={} user={} retryAfter={}s', req.tenantId, req.username, retryAfter)
+            audit.record(req.tenantId, null, req.username, null, 'AUTH_LOGIN_RATE_LIMITED', 'SESSION',
+                    req.username, "retryAfterSeconds=${retryAfter}")
+            throw new ApiException.TooManyRequests("登录尝试过于频繁，请 ${retryAfter} 秒后重试", 'LOGIN_RATE_LIMITED')
+        }
+
         def user = users.findByTenantIdAndUsername(req.tenantId, req.username).orElse(null)
         if (user == null || !user.active) {
+            rateLimiter.recordFailure(rateKey, nowMillis, windowMillis)
             log.warn('login failed tenant={} user={}: not found or inactive', req.tenantId, req.username)
+            audit.record(req.tenantId, null, req.username, null, 'AUTH_LOGIN_FAILED', 'SESSION',
+                    req.username, 'USER_NOT_FOUND_OR_INACTIVE')
             throw new ApiException.Unauthorized('用户名或密码错误', 'LOGIN_FAILED')
         }
 
         if (!BCrypt.checkpw(req.password, user.passwordHash)) {
+            rateLimiter.recordFailure(rateKey, nowMillis, windowMillis)
             log.warn('login failed tenant={} user={}: bad password', req.tenantId, req.username)
+            audit.record(req.tenantId, String.valueOf(user.id), user.username, user.role, 'AUTH_LOGIN_FAILED',
+                    'SESSION', user.username, 'BAD_PASSWORD')
             throw new ApiException.Unauthorized('用户名或密码错误', 'LOGIN_FAILED')
         }
 
+        rateLimiter.reset(rateKey)
         String token = issueToken(user)
         IssuedRefresh refresh = issueRefreshValue()
         refreshTokens.save(new RefreshToken(tenantId: user.tenantId, userId: user.id,

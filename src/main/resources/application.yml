@@ -84,6 +84,10 @@ shop:
     refresh-token-ttl: ${AUTH_REFRESH_TTL:2592000}    # 30 天（轮换式，每次 refresh 换新）
     # 仅本地/测试允许 X-Tenant-Id header 代替 JWT；aws 配置强制关闭。
     dev-allow-header: ${AUTH_DEV_ALLOW_HEADER:true}
+    # v4.2：登录失败限流（单实例内存滑动窗口，按 tenantId|username 计数）
+    rate-limit:
+      login-max-attempts: ${AUTH_LOGIN_MAX_ATTEMPTS:5}
+      login-window-seconds: ${AUTH_LOGIN_WINDOW_SECONDS:60}
 
   order:
     # 下单后超过该时长未支付 → 订单 EXPIRED + 库存释放
