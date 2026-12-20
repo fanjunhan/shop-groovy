@@ -34,25 +34,36 @@ interface OrderRepository extends CrudRepository<Order, Long> {
 
     List<Order> findByTenantIdAndCustomerIdOrderByCreatedAtDesc(String tenantId, String customerId)
 
-    /** 用户订单分页（按创建时间、主键倒序，保证分页稳定）。 */
-    @Query('''SELECT * FROM shop_order
-              WHERE tenant_id = :tenantId AND customer_id = :customerId
-              ORDER BY created_at DESC, id DESC
-              LIMIT :limit OFFSET :offset''')
-    List<Order> findPageByCustomer(String tenantId, String customerId, int limit, int offset)
-
-    @Query('SELECT COUNT(*) FROM shop_order WHERE tenant_id = :tenantId AND customer_id = :customerId')
-    long countByTenantIdAndCustomerId(String tenantId, String customerId)
-
-    /** ADMIN 查看本租户全部订单分页。 */
+    /**
+     * 订单分页查询（按创建时间、主键倒序，保证分页稳定）。
+     *
+     * <p>可选过滤：customerId（归属）、status（状态名）、[fromTime, toTime) 创建时间窗、
+     * orderNoPattern（已小写并转义 LIKE 通配符的模糊匹配串）。
+     * 默认值由 Service 填充（EPOCH / 9999 年），避免数据库对 NULL 时间参数的类型推断差异。
+     */
     @Query('''SELECT * FROM shop_order
               WHERE tenant_id = :tenantId
+                AND (:customerId IS NULL OR customer_id = :customerId)
+                AND (:status IS NULL OR status = :status)
+                AND created_at >= :fromTime
+                AND created_at < :toTime
+                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')
               ORDER BY created_at DESC, id DESC
               LIMIT :limit OFFSET :offset''')
-    List<Order> findPageByTenant(String tenantId, int limit, int offset)
+    List<Order> searchPage(String tenantId, @Nullable String customerId, @Nullable String status,
+                           Instant fromTime, Instant toTime, @Nullable String orderNoPattern,
+                           int limit, int offset)
 
-    @Query('SELECT COUNT(*) FROM shop_order WHERE tenant_id = :tenantId')
-    long countByTenantId(String tenantId)
+    /** 与 {@link #searchPage} 相同过滤条件的总数统计。 */
+    @Query('''SELECT COUNT(*) FROM shop_order
+              WHERE tenant_id = :tenantId
+                AND (:customerId IS NULL OR customer_id = :customerId)
+                AND (:status IS NULL OR status = :status)
+                AND created_at >= :fromTime
+                AND created_at < :toTime
+                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')''')
+    long countSearch(String tenantId, @Nullable String customerId, @Nullable String status,
+                     Instant fromTime, Instant toTime, @Nullable String orderNoPattern)
 
     /** 幂等兜底：同 tenant + 同 key 只插一次，靠唯一索引 uk_order_tenant_idem 挡住。 */
     boolean existsByTenantIdAndIdempotencyKey(String tenantId, String idempotencyKey)

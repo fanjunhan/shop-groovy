@@ -47,6 +47,17 @@ interface StockReservationRepository extends CrudRepository<StockReservation, Lo
               WHERE order_id = :orderId AND status = 'RESERVED' ''')
     int releaseByOrder(Long orderId)
 
+    /** 退款回补用：取该订单已确认（COMMITTED）且带桶号的预留。 */
+    @Query('''SELECT * FROM stock_reservation
+              WHERE tenant_id = :tenantId AND order_id = :orderId
+                AND status = 'COMMITTED' AND bucket_index >= 0''')
+    List<StockReservation> findCommittedByOrder(String tenantId, Long orderId)
+
+    /** COMMITTED → RELEASED（退款成功回补库存）。返回 1 才允许调用 inventory.release。 */
+    @Query('''UPDATE stock_reservation SET status = 'RELEASED'
+              WHERE id = :id AND status = 'COMMITTED' ''')
+    int markCommittedReleased(Long id)
+
     /** 对账用：按订单取出仍可释放的预留（含桶号）。 */
     @Query('''SELECT * FROM stock_reservation
               WHERE order_id = :orderId AND status = 'RESERVED' AND bucket_index >= 0''')

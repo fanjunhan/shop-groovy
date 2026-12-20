@@ -218,6 +218,30 @@ CREATE INDEX IF NOT EXISTS idx_ledger_payment ON payment_ledger(tenant_id, payme
 CREATE INDEX IF NOT EXISTS idx_ledger_payno   ON payment_ledger(pay_no, id);
 CREATE INDEX IF NOT EXISTS idx_ledger_money   ON payment_ledger(action, occurred_at);
 
+-- v3.7 新增：退款单（订单全额退款）
+CREATE TABLE IF NOT EXISTS shop_refund (
+  id                 BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id          VARCHAR(32)  NOT NULL,
+  refund_no          VARCHAR(40)  NOT NULL,
+  order_id           BIGINT       NOT NULL,
+  order_no           VARCHAR(40)  NOT NULL,
+  payment_id         BIGINT       NOT NULL,
+  pay_no             VARCHAR(40)  NOT NULL,
+  customer_id        VARCHAR(64)  NOT NULL,
+  amount_cents       BIGINT       NOT NULL,
+  currency           VARCHAR(8)   DEFAULT 'CNY',
+  channel            VARCHAR(24)  NOT NULL,
+  channel_refund_no  VARCHAR(96),
+  status             VARCHAR(16)  NOT NULL DEFAULT 'PENDING',  -- PENDING|SUCCEEDED|FAILED
+  reason             VARCHAR(200),
+  failure_message    VARCHAR(300),
+  created_at         TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+  updated_at         TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+  version            INT          DEFAULT 0,
+  CONSTRAINT uk_refund_tenant_refundno UNIQUE (tenant_id, refund_no)
+);
+CREATE INDEX IF NOT EXISTS idx_refund_order ON shop_refund(tenant_id, order_id, id DESC);
+
 -- H2 不支持部分索引（WHERE 子句），上面两条在 H2 下会建全量唯一索引或报错，
 -- 属预期差异：本地测试依赖实体层校验兜底，生产 PostgreSQL 才有真正的部分索引语义。
 -- PostgreSQL 侧建议追加：
@@ -242,6 +266,7 @@ CREATE TABLE IF NOT EXISTS tenant_user (
   role            VARCHAR(24)   NOT NULL DEFAULT 'CUSTOMER',  -- CUSTOMER|ADMIN
   display_name    VARCHAR(100)   NULL,
   active          BOOLEAN       NOT NULL DEFAULT TRUE,
+  token_version   INT           NOT NULL DEFAULT 0,      -- v3.8 登出/禁用即时失效
   last_login_at   TIMESTAMP,
   created_at      TIMESTAMP     DEFAULT CURRENT_TIMESTAMP,
   updated_at      TIMESTAMP     DEFAULT CURRENT_TIMESTAMP,
@@ -266,4 +291,23 @@ CREATE TABLE IF NOT EXISTS event_consume_record (
   consumed_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_event_consume_tenant ON event_consume_record(tenant_id, consumed_at DESC);
+
+-- ============================================================
+-- v3.8 新增：刷新令牌（轮换 + 复用检测）
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS refresh_token (
+  id                BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id         VARCHAR(32)  NOT NULL,
+  user_id           BIGINT       NOT NULL,
+  token_hash        VARCHAR(64)  NOT NULL,
+  family_id         VARCHAR(64)  NOT NULL,
+  expires_at        TIMESTAMP    NOT NULL,
+  revoked_at        TIMESTAMP,
+  replaced_by_hash  VARCHAR(64),
+  created_at        TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uk_refresh_token_hash UNIQUE (token_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_refresh_user ON refresh_token(tenant_id, user_id, id);
+CREATE INDEX IF NOT EXISTS idx_refresh_family ON refresh_token(family_id);
 

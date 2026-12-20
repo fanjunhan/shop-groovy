@@ -14,21 +14,33 @@ class LoginRequest {
     String username
     String password
 
-    /** 登录后是否返回 refresh token（默认 false，简化版只发 access token）。 */
+    /** 保留兼容字段；当前登录一律签发 refresh token。 */
     boolean rememberMe
+}
+
+/** 刷新令牌请求（公开端点 /api/auth/refresh，不要求 access token）。 */
+@CompileStatic
+@Serdeable
+class RefreshRequest {
+    String refreshToken
 }
 
 @CompileStatic
 @Serdeable
 class LoginResponse {
     String token          // JWT access token
-    long expiresIn        // 秒
+    long expiresIn        // access token 有效期（秒）
     String tokenType = 'Bearer'
     UserInfo user
+    String refreshToken   // 不透明刷新令牌（轮换式，每次 refresh 后旧值失效）
+    long refreshExpiresIn // 刷新令牌有效期（秒）
 
-    LoginResponse(String token, long expiresIn, String userId, String username, String role) {
+    LoginResponse(String token, long expiresIn, String userId, String username, String role,
+                  String refreshToken, long refreshExpiresIn) {
         this.token = token
         this.expiresIn = expiresIn
+        this.refreshToken = refreshToken
+        this.refreshExpiresIn = refreshExpiresIn
         this.user = new UserInfo(userId, username, role)
     }
 

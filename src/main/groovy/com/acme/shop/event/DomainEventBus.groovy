@@ -42,6 +42,8 @@ class EventTypeRegistry {
         register(com.acme.shop.payment.PaymentCreated)
         register(com.acme.shop.payment.PaymentSucceeded)
         register(com.acme.shop.payment.PaymentFailed)
+        register(com.acme.shop.payment.RefundSucceeded)
+        register(com.acme.shop.payment.RefundFailed)
     }
 
     void register(Class<? extends DomainEvent> clazz) {

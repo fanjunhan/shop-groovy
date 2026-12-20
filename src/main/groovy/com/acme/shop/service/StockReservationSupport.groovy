@@ -46,4 +46,17 @@ class StockReservationSupport {
         if (n > 0) log.warn('released {} reservations orderId={} source={}', n, orderId, source)
         n
     }
+
+    /** 退款成功：COMMITTED → RELEASED 并回补库存，靠 markCommittedReleased 保证只回补一次。 */
+    int restockByOrder(String tenantId, Long orderId, InventoryService inventory, String source) {
+        int n = 0
+        for (def r : reservations.findCommittedByOrder(tenantId, orderId)) {
+            if (reservations.markCommittedReleased(r.id) == 1) {
+                inventory.release(tenantId, r.productId, r.bucketIndex, r.qty)
+                n++
+            }
+        }
+        if (n > 0) log.warn('restocked {} reservations orderId={} source={}', n, orderId, source)
+        n
+    }
 }

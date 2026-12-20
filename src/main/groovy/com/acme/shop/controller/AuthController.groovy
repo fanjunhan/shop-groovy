@@ -2,8 +2,11 @@ package com.acme.shop.controller
 
 import com.acme.shop.dto.LoginRequest
 import com.acme.shop.dto.LoginResponse
+import com.acme.shop.dto.RefreshRequest
 import com.acme.shop.error.ErrorBody
 import com.acme.shop.service.AuthService
+import com.acme.shop.tenancy.TenantContext
+import com.acme.shop.tenancy.UserContext
 import groovy.transform.CompileStatic
 import io.micronaut.http.HttpResponse
 import io.micronaut.http.annotation.Body
@@ -23,9 +26,13 @@ class AuthController {
 
     private static final log = LoggerFactory.getLogger(AuthController)
     private final AuthService auth
+    private final TenantContext tenantContext
+    private final UserContext userContext
 
-    AuthController(AuthService auth) {
+    AuthController(AuthService auth, TenantContext tenantContext, UserContext userContext) {
         this.auth = auth
+        this.tenantContext = tenantContext
+        this.userContext = userContext
     }
 
     /**
@@ -39,6 +46,27 @@ class AuthController {
     HttpResponse<LoginResponse> login(@Body LoginRequest req) {
         HttpResponse.ok(auth.login(req))
                 .header('X-Tenant-Id', req.tenantId)
+    }
+
+    /**
+     * 刷新令牌（公开端点，不要求 access token，也无需 X-Tenant-Id）。
+     * POST /api/auth/refresh  Body: { "refreshToken": "..." }
+     * Response 200: 与登录相同结构，返回新的 access token 与轮换后的 refresh token
+     * Response 401: REFRESH_TOKEN_INVALID / REFRESH_TOKEN_REUSED / REFRESH_TOKEN_EXPIRED / USER_DISABLED
+     */
+    @Post('/refresh')
+    HttpResponse<LoginResponse> refresh(@Body RefreshRequest req) {
+        HttpResponse.ok(auth.refresh(req))
+    }
+
+    /**
+     * 登出（需要有效 access token）。
+     * 立即令当前用户所有 access token 失效（token_version+1）并吊销全部 refresh token。
+     */
+    @Post('/logout')
+    Map logout() {
+        auth.logout(tenantContext.require(), userContext.get()?.userId)
+        [ok: true]
     }
 
     /**

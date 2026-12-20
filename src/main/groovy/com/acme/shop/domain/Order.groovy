@@ -37,6 +37,10 @@ class Order {
         /** 库存已确认、支付成功，可以发 order.placed */
         PAID,
         FULFILLED,
+        /** 已发起退款，等待渠道结果（占用中，禁止重复退款） */
+        REFUNDING,
+        /** 全额退款完成，终态 */
+        REFUNDED,
         /** 业务主动取消（库存不足 / 用户取消） */
         CANCELLED,
         /** 对账判定超时未确认 */
@@ -118,7 +122,8 @@ class Order {
 
     @Transient
     boolean isTerminal() {
-        status == Status.FULFILLED || status == Status.CANCELLED || status == Status.EXPIRED
+        status == Status.FULFILLED || status == Status.REFUNDED ||
+                status == Status.CANCELLED || status == Status.EXPIRED
     }
 
     /** 是否已过支付/确认期限。仅 PENDING_STOCK 有意义。 */

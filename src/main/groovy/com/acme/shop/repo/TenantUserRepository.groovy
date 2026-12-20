@@ -24,4 +24,9 @@ interface TenantUserRepository extends CrudRepository<TenantUser, Long> {
     /** 登录成功后刷新 last_login_at。 */
     @Query('UPDATE tenant_user SET last_login_at = :loginAt WHERE id = :id')
     int updateLogin(Long id, Instant loginAt)
+
+    /** 登出/强制下线：token_version +1，令已签发 access token 立即失效。 */
+    @Query('''UPDATE tenant_user SET token_version = token_version + 1, updated_at = :now
+              WHERE tenant_id = :tenantId AND id = :id''')
+    int bumpTokenVersion(String tenantId, Long id, Instant now)
 }

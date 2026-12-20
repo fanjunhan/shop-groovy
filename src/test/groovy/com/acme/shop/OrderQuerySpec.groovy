@@ -7,6 +7,7 @@ import com.acme.shop.dto.CreateOrderResponse
 import com.acme.shop.dto.LoginRequest
 import com.acme.shop.dto.LoginResponse
 import com.acme.shop.dto.ProductView
+import com.acme.shop.repo.OrderRepository
 import com.acme.shop.repo.TenantUserRepository
 import com.acme.shop.service.AuthService
 import io.micronaut.core.type.Argument
@@ -20,6 +21,9 @@ import io.micronaut.test.extensions.spock.annotation.MicronautTest
 import jakarta.inject.Inject
 import spock.lang.Specification
 
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+
 /**
  * 订单与支付单用户侧查询接口验证：
  * 1. 订单列表/详情按 JWT customerId 过滤，分页稳定，ADMIN 可代查全部；
@@ -32,6 +36,7 @@ class OrderQuerySpec extends Specification {
 
     @Inject @Client('/') HttpClient httpClient
     @Inject TenantUserRepository users
+    @Inject OrderRepository orders
 
     LoginResponse admin
     ProductView product
@@ -208,6 +213,87 @@ class OrderQuerySpec extends Specification {
         then:
         cancelled.status == 'CANCELLED'
         cancelled.cancelReason == 'OPS_CANCEL'
+    }
+
+    def '订单列表支持按状态与创建时间范围筛选，非法参数返回 400'() {
+        given:
+        def ua = newCustomer('oq-fa')
+        def o1 = createOrder(ua.user.userId, ua.token, "oq-filter-${runId}-1")
+        def o2 = createOrder(ua.user.userId, ua.token, "oq-filter-${runId}-2")
+        def o3 = createOrder(ua.user.userId, ua.token, "oq-filter-${runId}-3")
+        postMap("/api/orders/${o2.orderNo}/cancel".toString(), ua.token)
+        Instant now = Instant.now()
+        Instant from36h = now.minus(36, ChronoUnit.HOURS)
+        Instant to12h = now.minus(12, ChronoUnit.HOURS)
+        orders.backdate(orders.findByTenantIdAndOrderNo('acme-corp', o1.orderNo).get().id, now.minus(3, ChronoUnit.DAYS))
+        orders.backdate(orders.findByTenantIdAndOrderNo('acme-corp', o2.orderNo).get().id, now.minus(24, ChronoUnit.HOURS))
+
+        when:
+        def cancelled = getMap('/api/orders?status=CANCELLED', ua.token)
+        def pending = getMap('/api/orders?status=pending_stock', ua.token)
+        def windowMillis = getMap("/api/orders?from=${from36h.toEpochMilli()}&to=${to12h.toEpochMilli()}", ua.token)
+        def windowIso = getMap("/api/orders?from=${from36h}&to=${to12h}".toString(), ua.token)
+        def combined = getMap("/api/orders?status=CANCELLED&from=${from36h}&to=${to12h}".toString(), ua.token)
+        def invalidStatus = status(HttpRequest.GET('/api/orders?status=NOPE')
+                .header('Authorization', "Bearer ${ua.token}"))
+        def wrongRange = status(HttpRequest.GET("/api/orders?from=${now}&to=${now.minus(1, ChronoUnit.DAYS)}".toString())
+                .header('Authorization', "Bearer ${ua.token}"))
+        def badFormat = status(HttpRequest.GET('/api/orders?from=not-a-time')
+                .header('Authorization', "Bearer ${ua.token}"))
+        def tooLong = status(HttpRequest.GET("/api/orders?orderNo=${'x' * 65}".toString())
+                .header('Authorization', "Bearer ${ua.token}"))
+
+        then: '按状态筛选（大小写不敏感）'
+        cancelled.total == 1
+        (cancelled.items as List)*.orderNo == [o2.orderNo]
+        pending.total == 2
+        (pending.items as List)*.orderNo == [o3.orderNo, o1.orderNo]
+
+        and: '时间窗左闭右开，毫秒时间戳与 ISO-8601 均可'
+        windowMillis.total == 1
+        windowMillis.items[0].orderNo == o2.orderNo
+        windowIso.total == 1
+        windowIso.items[0].orderNo == o2.orderNo
+
+        and: '多条件组合'
+        combined.total == 1
+        combined.items[0].orderNo == o2.orderNo
+
+        and: '非法参数返回 400'
+        invalidStatus == 400
+        wrongRange == 400
+        badFormat == 400
+        tooLong == 400
+    }
+
+    def '订单号模糊搜索大小写不敏感、LIKE 通配符被转义，ADMIN 可跨客户组合筛选'() {
+        given:
+        def ua = newCustomer('oq-sa')
+        def ub = newCustomer('oq-sb')
+        def oa = createOrder(ua.user.userId, ua.token, "oq-search-${runId}-a")
+        def ob = createOrder(ub.user.userId, ub.token, "oq-search-${runId}-b")
+        String lower = oa.orderNo.toLowerCase()
+
+        when:
+        def mine = getMap("/api/orders?orderNo=${lower}".toString(), ua.token)
+        def otherScope = getMap("/api/orders?orderNo=${lower}".toString(), ub.token)
+        def percent = getMap('/api/orders?orderNo=%25', admin.token)
+        def underscore = getMap('/api/orders?orderNo=_', admin.token)
+        def adminSearch = getMap("/api/orders?customerId=${ua.user.userId}&status=PENDING_STOCK&orderNo=${oa.orderNo.substring(0, 6).toLowerCase()}".toString(), admin.token)
+
+        then: '普通用户搜索范围仍限制在本人订单'
+        mine.total == 1
+        mine.items[0].orderNo == oa.orderNo
+        otherScope.total == 0
+
+        and: 'LIKE 通配符按字面量匹配，不会扩大结果集'
+        percent.total == 0
+        underscore.total == 0
+
+        and: 'ADMIN 可跨客户按订单号 + 状态 + 客户组合筛选'
+        adminSearch.total == 1
+        adminSearch.items[0].orderNo == oa.orderNo
+        ob.orderNo != oa.orderNo
     }
 
     def '支付单列表按归属过滤，ADMIN 可按客户过滤或查看全部'() {

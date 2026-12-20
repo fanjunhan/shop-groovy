@@ -44,4 +44,10 @@ interface PaymentChannel {
 
     /** 关单（用户未支付时释放渠道侧预占）。幂等，渠道不支持时返回 false。 */
     boolean close(String outTradeNo)
+
+    /**
+     * 原路退款。必须按 refundNo 幂等（同一 refundNo 重复调用返回同一结果），
+     * 不允许在本地事务内调用。
+     */
+    RefundResult refund(RefundRequest req)
 }

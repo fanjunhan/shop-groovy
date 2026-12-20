@@ -81,6 +81,7 @@ shop:
     # Nimbus HS256 签名密钥（至少 32 字节）。生产环境必须通过 JWT_SECRET 注入。
     jwt-secret: ${JWT_SECRET:local-dev-secret-change-me-32chars-minimum!!}
     access-token-ttl: ${AUTH_ACCESS_TTL:3600}         # 1 小时
+    refresh-token-ttl: ${AUTH_REFRESH_TTL:2592000}    # 30 天（轮换式，每次 refresh 换新）
     # 仅本地/测试允许 X-Tenant-Id header 代替 JWT；aws 配置强制关闭。
     dev-allow-header: ${AUTH_DEV_ALLOW_HEADER:true}
 

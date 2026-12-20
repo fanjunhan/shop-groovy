@@ -1,6 +1,10 @@
 package com.acme.shop
 
+import com.acme.shop.domain.Order
 import com.acme.shop.domain.OutboxEvent
+import com.acme.shop.domain.TenantUser
+import com.acme.shop.dto.LoginRequest
+import com.acme.shop.dto.RefreshRequest
 import com.acme.shop.error.ApiException
 import com.acme.shop.event.DefaultDomainEventBus
 import com.acme.shop.event.DomainEventBus
@@ -8,6 +12,8 @@ import com.acme.shop.event.EventTypeRegistry
 import com.acme.shop.event.OrderPlaced
 import com.acme.shop.repo.OrderRepository
 import com.acme.shop.repo.OutboxRepository
+import com.acme.shop.repo.TenantUserRepository
+import com.acme.shop.service.AuthService
 import com.acme.shop.service.CartService
 import com.acme.shop.service.CatalogService
 import com.acme.shop.service.InventoryService
@@ -106,6 +112,15 @@ class PostgresIntegrationSpec extends Specification {
 
     private TenantContext tenantContext() { ctx.getBean(TenantContext) }
 
+    private static String errorCode(Closure<?> call) {
+        try {
+            call.call()
+            return null
+        } catch (ApiException e) {
+            return e.code
+        }
+    }
+
     private Map setupTenant(String tenant, int stock) {
         CatalogService catalog = ctx.getBean(CatalogService)
         InventoryService inventory = ctx.getBean(InventoryService)
@@ -135,11 +150,14 @@ class PostgresIntegrationSpec extends Specification {
 
         expect:
         history.any { it.version == '1' && it.success == true }
+        history.any { it.version == '2' && it.success == true }
+        history.any { it.version == '3' && it.success == true }
+        history.any { it.version == '4' && it.success == true }
         tables.containsAll([
                 'product', 'inventory_item', 'shop_order', 'order_item', 'cart_item',
                 'stock_reservation', 'idempotency_record', 'outbox_event',
-                'shop_payment', 'payment_callback_receipt', 'payment_ledger',
-                'tenant_user', 'event_consume_record'
+                'shop_payment', 'payment_callback_receipt', 'payment_ledger', 'shop_refund',
+                'tenant_user', 'refresh_token', 'event_consume_record'
         ])
     }
 
@@ -237,6 +255,8 @@ class PostgresIntegrationSpec extends Specification {
         LocalOutboxRelay relay = ctx.getBean(LocalOutboxRelay)
         DomainEventBus bus = ctx.getBean(DomainEventBus)
         (bus as DefaultDomainEventBus).reset()
+        // 外部 PostgreSQL 会跨 JVM 持久化，先清理历史遗留的待投递事件，避免干扰本次计数
+        outbox.deleteAll()
 
         20.times { int i ->
             def evt = new OrderPlaced(tenant, "PG-ORD-${i}", "c${i}", 1000L + i)
@@ -288,6 +308,12 @@ class PostgresIntegrationSpec extends Specification {
         def detail = tenantContext().runAs(tenant) { orderQuery.detail(tenant, o1.orderNo) }
         def payPage = tenantContext().runAs(tenant) { payments.list(tenant, 'c1', 0, 10) }
         def cancelled = tenantContext().runAs(tenant) { orders.cancel(tenant, o1.orderNo, 'USER_CANCEL') }
+        def cancelledOnly = tenantContext().runAs(tenant) {
+            orderQuery.list(tenant, 'c1', Order.Status.CANCELLED, null, null, null, 0, 10)
+        }
+        def byOrderNo = tenantContext().runAs(tenant) {
+            orderQuery.list(tenant, null, null, null, null, o2.orderNo, 0, 10)
+        }
 
         then:
         page0.total == 2
@@ -303,5 +329,120 @@ class PostgresIntegrationSpec extends Specification {
         (payPage.items*.orderNo as List).containsAll([o1.orderNo, o2.orderNo])
         cancelled.status == 'CANCELLED'
         tenantContext().runAs(tenant) { orderQuery.detail(tenant, o1.orderNo).status == 'CANCELLED' }
+        cancelledOnly.total == 1
+        cancelledOnly.items[0].orderNo == o1.orderNo
+        byOrderNo.total == 1
+        byOrderNo.items[0].orderNo == o2.orderNo
+
+        cleanup: '取消订单会写 outbox 事件，清掉避免污染外部持久化 PostgreSQL 的后续运行'
+        ctx.getBean(OutboxRepository).deleteAll()
+    }
+
+    def 'PostgreSQL 上全额退款成功并回补库存'() {
+        given:
+        String tenant = "pg-refund-${RUN_ID}"
+        def p = setupTenant(tenant, 100).product
+        CartService cart = ctx.getBean(CartService)
+        OrderService orders = ctx.getBean(OrderService)
+        InventoryService inventory = ctx.getBean(InventoryService)
+        com.acme.shop.payment.PaymentService payments = ctx.getBean(com.acme.shop.payment.PaymentService)
+        com.acme.shop.payment.RefundService refundService = ctx.getBean(com.acme.shop.payment.RefundService)
+        com.acme.shop.payment.RefundReconciliationJob recovery = ctx.getBean(com.acme.shop.payment.RefundReconciliationJob)
+        com.acme.shop.payment.repo.RefundRepository refundRepo = ctx.getBean(com.acme.shop.payment.repo.RefundRepository)
+        com.acme.shop.payment.repo.PaymentRepository paymentRepo = ctx.getBean(com.acme.shop.payment.repo.PaymentRepository)
+        OrderRepository orderRepo = ctx.getBean(OrderRepository)
+        def order = tenantContext().runAs(tenant) {
+            cart.addItem(tenant, 'c1', p.sku, 2)
+            orders.create(tenant, 'c1', 'pg-refund-1')
+        }
+        tenantContext().runAs(tenant) {
+            def cr = payments.charge(tenant, order.payNo)
+            payments.onCallback(tenant, new com.acme.shop.payment.channel.CallbackResult(
+                    eventId: "EVT-${order.payNo}-SUCCESS", outTradeNo: order.payNo,
+                    channelTradeNo: cr.channelTradeNo, status: 'SUCCESS',
+                    amountCents: order.totalCents, paidAtEpochMilli: System.currentTimeMillis(),
+                    rawBody: '{}', source: 'CALLBACK'))
+        }
+
+        when:
+        def refund = tenantContext().runAs(tenant) {
+            refundService.refund(tenant, order.orderNo, 'pg-refund-test')
+        }
+        int afterRefund = tenantContext().runAs(tenant) { inventory.available(tenant, p.id) }
+
+        then:
+        refund.status == 'SUCCEEDED'
+        refund.orderNo == order.orderNo
+        refund.payNo == order.payNo
+        refund.amountCents == order.totalCents
+        refund.channelRefundNo != null
+        tenantContext().runAs(tenant) {
+            orderRepo.findByTenantIdAndOrderNo(tenant, order.orderNo).get().status == Order.Status.REFUNDED
+        }
+        afterRefund == 100
+
+        when: '模拟事务 A 后崩溃留下的悬挂退款（REFUNDING + PENDING），由补偿任务在 PG 上收敛'
+        def stuckOrder = tenantContext().runAs(tenant) {
+            cart.addItem(tenant, 'c2', p.sku, 1)
+            orders.create(tenant, 'c2', 'pg-refund-2')
+        }
+        tenantContext().runAs(tenant) {
+            def cr2 = payments.charge(tenant, stuckOrder.payNo)
+            payments.onCallback(tenant, new com.acme.shop.payment.channel.CallbackResult(
+                    eventId: "EVT-${stuckOrder.payNo}-SUCCESS", outTradeNo: stuckOrder.payNo,
+                    channelTradeNo: cr2.channelTradeNo, status: 'SUCCESS',
+                    amountCents: stuckOrder.totalCents, paidAtEpochMilli: System.currentTimeMillis(),
+                    rawBody: '{}', source: 'CALLBACK'))
+            def o2 = orderRepo.findByTenantIdAndOrderNo(tenant, stuckOrder.orderNo).get()
+            def pay2 = paymentRepo.findByTenantIdAndPayNo(tenant, stuckOrder.payNo).get()
+            assert orderRepo.transition(tenant, o2.id, Order.Status.PAID, Order.Status.REFUNDING, null) == 1
+            refundRepo.save(new com.acme.shop.payment.Refund(
+                    tenantId: tenant, refundNo: "RF-STUCK-${RUN_ID}", orderId: o2.id, orderNo: o2.orderNo,
+                    paymentId: pay2.id, payNo: pay2.payNo, customerId: 'c2',
+                    amountCents: pay2.payAmountCents, currency: pay2.currency, channel: pay2.channel,
+                    status: com.acme.shop.payment.Refund.Status.PENDING, reason: 'pg-stuck'))
+        }
+        int settled = recovery.recoverBefore(Instant.now().plusSeconds(5))
+        int afterRecovery = tenantContext().runAs(tenant) { inventory.available(tenant, p.id) }
+
+        then:
+        settled == 1
+        afterRecovery == 100
+        tenantContext().runAs(tenant) {
+            orderRepo.findByTenantIdAndOrderNo(tenant, stuckOrder.orderNo).get().status == Order.Status.REFUNDED
+        }
+        refundRepo.findByTenantIdAndOrderNoOrderByIdDesc(tenant, stuckOrder.orderNo)[0].status == com.acme.shop.payment.Refund.Status.SUCCEEDED
+
+        cleanup:
+        ctx.getBean(OutboxRepository).deleteAll()
+    }
+
+    def 'PostgreSQL 上 refresh token 轮换、复用吊销与登出版本号递增正常'() {
+        given:
+        String tenant = "pg-auth-${RUN_ID}"
+        String username = "u-${RUN_ID}"
+        AuthService auth = ctx.getBean(AuthService)
+        TenantUserRepository userRepo = ctx.getBean(TenantUserRepository)
+        userRepo.save(new TenantUser(tenant, username, AuthService.hashPassword('pass123'), 'CUSTOMER'))
+
+        when:
+        def login = auth.login(new LoginRequest(tenantId: tenant, username: username, password: 'pass123'))
+        def refreshed = auth.refresh(new RefreshRequest(refreshToken: login.refreshToken))
+        def reuse = errorCode { auth.refresh(new RefreshRequest(refreshToken: login.refreshToken)) }
+
+        then:
+        login.refreshToken
+        refreshed.refreshToken != login.refreshToken
+        refreshed.token != login.token
+        reuse == 'REFRESH_TOKEN_REUSED'
+
+        when: '重新登录后登出'
+        def session = auth.login(new LoginRequest(tenantId: tenant, username: username, password: 'pass123'))
+        auth.logout(tenant, session.user.userId)
+        def afterLogout = errorCode { auth.refresh(new RefreshRequest(refreshToken: session.refreshToken)) }
+
+        then:
+        afterLogout == 'REFRESH_TOKEN_REUSED'
+        userRepo.findByTenantIdAndUsername(tenant, username).get().tokenVersion == 1
     }
 }

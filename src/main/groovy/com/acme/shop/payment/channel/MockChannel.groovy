@@ -25,6 +25,8 @@ class MockChannel implements PaymentChannel {
 
     /** outTradeNo -> 渠道交易号 */
     private final Map<String, String> trades = new ConcurrentHashMap<>()
+    /** refundNo -> 退款结果（幂等：重复请求返回同一结果） */
+    private final Map<String, RefundResult> refunds = new ConcurrentHashMap<>()
     /** 已被外部标记为收款成功的 outTradeNo（查单兜底用） */
     private final Set<String> paidExternally = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private final Map<String, Long> paidAmounts = new ConcurrentHashMap<>()
@@ -84,6 +86,30 @@ class MockChannel implements PaymentChannel {
     @Override
     boolean close(String outTradeNo) {
         trades.remove(outTradeNo) != null
+    }
+
+    /**
+     * Mock 退款：按 refundNo 幂等；reason 含 FAIL 时模拟渠道拒绝（用于验证失败回滚与重试）。
+     */
+    @Override
+    RefundResult refund(RefundRequest req) {
+        def existing = refunds.get(req.refundNo)
+        if (existing != null) return existing
+        RefundResult r
+        if (req.reason?.toUpperCase()?.contains('FAIL')) {
+            r = new RefundResult(refundNo: req.refundNo, status: 'FAILED',
+                    message: 'mock refund rejected', rawResponse: '{"mock":"refund_failed"}')
+        } else {
+            String rno = 'MOCK-R-' + DigestUtils.sha256Hex("${req.refundNo}|${req.payNo}").take(24)
+            // reason 含 LONG 时返回超长原始报文，用于验证台账截断不会超出列宽
+            String raw = req.reason?.toUpperCase()?.contains('LONG')
+                    ? '{"mock":"refund_ok","padding":"' + ('x' * 3000) + '"}'
+                    : '{"mock":"refund_ok"}'
+            r = new RefundResult(refundNo: req.refundNo, channelRefundNo: rno, status: 'SUCCEEDED',
+                    rawResponse: raw)
+        }
+        refunds.put(req.refundNo, r)
+        r
     }
 
     /**

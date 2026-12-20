@@ -43,6 +43,13 @@ class TenantUser {
     @MappedProperty('active')
     boolean active = true
 
+    /**
+     * 令牌版本：写入 JWT 的 tv claim。登出/强制下线时 +1，
+     * TenantFilter 校验时与库内值比对，旧 access token 立即失效。
+     */
+    @MappedProperty('token_version')
+    int tokenVersion = 0
+
     @Nullable
     @MappedProperty('last_login_at')
     Instant lastLoginAt

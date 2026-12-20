@@ -36,9 +36,11 @@ class PaymentLedger {
         FAILED,
         /** 本地关单 */
         CLOSED,
-        /** 退款发起与到账（v3.3 预留） */
+        /** 退款发起与到账 */
         REFUND_REQUESTED,
         REFUNDED,
+        /** 渠道退款失败（未发生资金移动） */
+        REFUND_FAILED,
         /** 对账差异标记 */
         RECONCILE_MISMATCH
     }
@@ -106,9 +108,15 @@ class PaymentLedger {
         this.rawPayload = truncate(rawPayload)
     }
 
+    private static final String TRUNCATED_SUFFIX = '...[truncated]'
+
+    /** 截断后总长度保证不超过 max（后缀计入上限），重复调用幂等。 */
     static String truncate(String s, int max = 2000) {
         if (s == null) return null
-        s.length() <= max ? s : s.substring(0, max) + '...[truncated]'
+        if (max <= 0) return ''
+        if (s.length() <= max) return s
+        if (max <= TRUNCATED_SUFFIX.length()) return s.substring(0, max)
+        s.substring(0, max - TRUNCATED_SUFFIX.length()) + TRUNCATED_SUFFIX
     }
 
     /** 幂等补齐：同一支付单同一动作在同一秒内重复记录时，业务侧可先查再决定是否写。 */

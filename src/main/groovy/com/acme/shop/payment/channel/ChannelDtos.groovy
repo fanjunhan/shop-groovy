@@ -47,6 +47,33 @@ class ChannelQueryResult {
     boolean isFailed() { status == 'FAILED' }
 }
 
+/** 渠道退款请求。refundNo 是渠道侧幂等键。 */
+@CompileStatic
+@Serdeable
+class RefundRequest {
+    String tenantId
+    String refundNo
+    String payNo
+    String orderNo
+    String channelTradeNo
+    long amountCents
+    String currency
+    String reason
+}
+
+/** 渠道退款结果。status 统一收敛为 SUCCEEDED / FAILED。 */
+@CompileStatic
+@Serdeable
+class RefundResult {
+    String refundNo
+    String channelRefundNo
+    String status
+    String message
+    String rawResponse
+
+    boolean isSucceeded() { status == 'SUCCEEDED' }
+}
+
 /** 验签通过后的回调结构。 */
 @CompileStatic
 @Serdeable

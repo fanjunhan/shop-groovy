@@ -1,6 +1,8 @@
 package com.acme.shop.tenancy
 
+import com.acme.shop.domain.TenantUser
 import com.acme.shop.error.ErrorBody
+import com.acme.shop.repo.TenantUserRepository
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSVerifier
 import com.nimbusds.jose.crypto.MACVerifier
@@ -22,6 +24,7 @@ import io.micronaut.context.annotation.Value
 import jakarta.inject.Inject
 import org.reactivestreams.Publisher
 import reactor.core.publisher.Flux
+import org.slf4j.LoggerFactory
 import org.slf4j.MDC
 
 import java.util.concurrent.ConcurrentHashMap
@@ -42,6 +45,7 @@ import java.util.concurrent.atomic.AtomicInteger
 @Filter(['/api/**', '/admin/**'])
 class TenantFilter implements HttpServerFilter {
 
+    private static final log = LoggerFactory.getLogger(TenantFilter)
     private static final String AUTH_HEADER = 'Authorization'
     private static final String HEADER_TENANT = 'X-Tenant-Id'
     private static final String TRACE = 'X-Trace-Id'
@@ -50,7 +54,7 @@ class TenantFilter implements HttpServerFilter {
 
     /** 跳过鉴权的路径前缀。 */
     private static final Set<String> PUBLIC_PREFIXES = [
-        '/api/auth/login', '/api/auth/ping'
+        '/api/auth/login', '/api/auth/ping', '/api/auth/refresh'
     ] as Set
 
     @Inject TenantContext tenantContext
@@ -59,12 +63,17 @@ class TenantFilter implements HttpServerFilter {
     /** Nimbus HMAC verifier —— 和 AuthService 的 signer 用同一个 secret。 */
     private final JWSVerifier verifier
 
+    /** 校验 token_version / active（登出与禁用用户即时失效）。 */
+    private final TenantUserRepository users
+
     /** 开发便捷模式：允许用 X-Tenant-Id header 绕过 JWT。 */
     @Value('${shop.auth.dev-allow-header:false}')
     boolean devAllowHeader
 
-    TenantFilter(@Value('${shop.auth.jwt-secret:local-dev-secret-change-me-32chars-minimum!!}') String jwtSecret) {
+    TenantFilter(@Value('${shop.auth.jwt-secret:local-dev-secret-change-me-32chars-minimum!!}') String jwtSecret,
+                 TenantUserRepository users) {
         this.verifier = new MACVerifier(jwtSecret.bytes)
+        this.users = users
     }
 
     private final ConcurrentHashMap<String, AtomicInteger> inflight = new ConcurrentHashMap<>()
@@ -85,6 +94,7 @@ class TenantFilter implements HttpServerFilter {
         String username = null
         String role = null
 
+        Long tokenVersion = null
         String authz = request.headers.get(AUTH_HEADER)
         if (authz && authz.regionMatches(true, 0, 'Bearer ', 0, 7)) {
             String token = authz.substring(7).trim()
@@ -100,19 +110,41 @@ class TenantFilter implements HttpServerFilter {
                         signatureValid &&
                         ISSUER == claims.issuer &&
                         temporalValid) {
-                    tenant = claims.getStringClaim('tenant_id')
-                    userId = claims.getStringClaim('user_id')
-                    username = claims.getStringClaim('username')
-                    role = claims.getStringClaim('role')
-                    if (!tenant || !userId || !username || !role) {
-                        tenant = null
-                        userId = null
-                        username = null
-                        role = null
+                    String cTenant = claims.getStringClaim('tenant_id')
+                    String cUserId = claims.getStringClaim('user_id')
+                    String cUsername = claims.getStringClaim('username')
+                    String cRole = claims.getStringClaim('role')
+                    Long cTv = claims.getLongClaim('tv')
+                    if (cTenant && cUserId && cUsername && cRole && cTv != null) {
+                        tenant = cTenant
+                        userId = cUserId
+                        username = cUsername
+                        role = cRole
+                        tokenVersion = cTv
                     }
                 }
             } catch (Exception ignored) {
                 // JWT parse / verify / claims 失败 —— 当作无有效 token
+            }
+        }
+
+        // JWT 签名与 claims 已验证：复核用户版本/启用状态。
+        // 凭证解析问题返回 401；数据库访问异常返回 503，避免把基础设施故障伪装成登录失效。
+        if (tenant && userId && username && role && tokenVersion != null) {
+            Boolean matches
+            try {
+                matches = userMatchesToken(tenant, userId, tokenVersion)
+            } catch (Exception e) {
+                log.error('auth user lookup failed tenant={} userId={}: {}', tenant, userId, e.message, e)
+                return Publishers.just(
+                    HttpResponse.status(HttpStatus.SERVICE_UNAVAILABLE)
+                        .body(ErrorBody.of('AUTH_BACKEND_UNAVAILABLE', '认证依赖暂时不可用，请稍后重试')))
+            }
+            if (!matches) {
+                tenant = null
+                userId = null
+                username = null
+                role = null
             }
         }
 
@@ -174,6 +206,22 @@ class TenantFilter implements HttpServerFilter {
                     MDC.clear()
                     counter.decrementAndGet()
                 }
+    }
+
+    /**
+     * access token 的 tv claim 必须等于库内当前 token_version，且用户仍启用。
+     * 登出/强制下线/禁用用户后旧 token 立即失效；查询按主键 + tenant 走唯一索引。
+     * 仅 userId 无法解析为数字时返回 false（凭证无效）；数据库异常向上抛出由调用方转 503。
+     */
+    private boolean userMatchesToken(String tenant, String userId, long tokenVersion) {
+        Long uid
+        try {
+            uid = Long.valueOf(userId)
+        } catch (NumberFormatException ignored) {
+            return false
+        }
+        TenantUser u = users.findByTenantIdAndId(tenant, uid).orElse(null)
+        return u != null && u.active && u.tokenVersion == (int) tokenVersion
     }
 
     private static class TenantPropagation implements ThreadPropagatedContextElement<String> {
