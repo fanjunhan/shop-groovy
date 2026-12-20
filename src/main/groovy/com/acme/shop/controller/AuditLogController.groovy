@@ -49,7 +49,7 @@ class AuditLogController {
                             @QueryValue @Nullable String to,
                             @QueryValue(defaultValue = '0') @Min(0L) Integer page,
                             @QueryValue(defaultValue = '20') @Min(1L) @Max(100L) Integer size) {
-        access.requireAdmin()
+        access.requireAuditRead()
         String tenant = tenantContext.require()
         def fromTime = QueryParams.parseTime(from, 'from')
         def toTime = QueryParams.parseTime(to, 'to')
@@ -62,7 +62,7 @@ class AuditLogController {
     /** 审计日志详情（仅本租户；跨租户返回 404 不暴露存在性）。 */
     @Get('/{id}')
     AuditLogView get(@PathVariable Long id) {
-        access.requireAdmin()
+        access.requireAuditRead()
         String tenant = tenantContext.require()
         audit.detail(tenant, id)
     }

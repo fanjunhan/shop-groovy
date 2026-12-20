@@ -57,6 +57,9 @@ class TenantFilter implements HttpServerFilter {
         '/api/auth/login', '/api/auth/ping', '/api/auth/refresh'
     ] as Set
 
+    /** 允许进入 /admin/** 的角色；具体端点读写下放给控制器/服务校验（RBAC）。 */
+    private static final Set<String> ADMIN_AREA_ROLES = ['ADMIN', 'OPERATOR', 'AUDITOR'] as Set
+
     @Inject TenantContext tenantContext
     @Inject UserContext userContext
 
@@ -169,10 +172,10 @@ class TenantFilter implements HttpServerFilter {
                 HttpResponse.badRequest(ErrorBody.of('TENANT_INVALID', 'tenantId 仅允许小写字母、数字、下划线、连字符')))
         }
 
-        if (path.startsWith('/admin/') && role != 'ADMIN') {
+        if (path.startsWith('/admin/') && !ADMIN_AREA_ROLES.contains(role)) {
             return Publishers.just(
                 HttpResponse.status(HttpStatus.FORBIDDEN)
-                    .body(ErrorBody.of('ADMIN_REQUIRED', '该端点需要 ADMIN 角色')))
+                    .body(ErrorBody.of('ADMIN_REQUIRED', '该端点需要 ADMIN / OPERATOR / AUDITOR 角色')))
         }
 
         // ---- 5. 租户级并发限流 ----

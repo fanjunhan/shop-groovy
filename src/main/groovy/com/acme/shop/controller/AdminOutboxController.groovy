@@ -5,11 +5,13 @@ import com.acme.shop.dto.OkResponse
 import com.acme.shop.error.ApiException
 import com.acme.shop.repo.OutboxRepository
 import com.acme.shop.service.AuditService
+import com.acme.shop.tenancy.AccessControl
 import com.acme.shop.tenancy.TenantContext
 import com.acme.shop.tenancy.UserContext
 import groovy.transform.CompileStatic
 import io.micronaut.http.HttpResponse
 import io.micronaut.http.annotation.*
+import io.micronaut.serde.annotation.Serdeable
 import io.micronaut.validation.Validated
 import jakarta.validation.constraints.Min
 import org.slf4j.LoggerFactory
@@ -41,13 +43,15 @@ class AdminOutboxController {
 
     private final OutboxRepository outbox
     private final AuditService audit
+    private final AccessControl access
     private final TenantContext tenantContext
     private final UserContext userContext
 
-    AdminOutboxController(OutboxRepository outbox, AuditService audit,
+    AdminOutboxController(OutboxRepository outbox, AuditService audit, AccessControl access,
                           TenantContext tenantContext, UserContext userContext) {
         this.outbox = outbox
         this.audit = audit
+        this.access = access
         this.tenantContext = tenantContext
         this.userContext = userContext
     }
@@ -60,6 +64,7 @@ class AdminOutboxController {
     /** DLQ 列表：只返回本租户的 DEAD 事件。 */
     @Get('/dead')
     List<DeadEventView> dead(@QueryValue(defaultValue = '100') @Min(1L) Integer limit) {
+        access.requireOutboxRead()
         String tenant = tenantContext.require()
         outbox.findByTenantIdAndStatusOrderByIdDesc(tenant, OutboxEvent.Status.DEAD, Math.min(limit, 500))
                 .collect { DeadEventView.of(it) }
@@ -68,6 +73,7 @@ class AdminOutboxController {
     /** 单条详情，跨租户访问返回 404（不暴露存在性）。 */
     @Get('/{id}')
     OutboxEventView get(Long id) {
+        access.requireOutboxRead()
         String tenant = tenantContext.require()
         def e = outbox.findByIdAndTenantId(id, tenant).orElseThrow {
             new ApiException.NotFound("outbox 事件 $id 不存在", 'OUTBOX_NOT_FOUND')
@@ -82,6 +88,7 @@ class AdminOutboxController {
     @Post('/{id}/replay')
     HttpResponse<OkResponse> replay(Long id,
                                     @QueryValue(defaultValue = 'false') Boolean forceSettled) {
+        access.requireOutboxWrite()
         String tenant = tenantContext.require()
         def e = outbox.findByIdAndTenantId(id, tenant).orElseThrow {
             new ApiException.NotFound("outbox 事件 $id 不存在", 'OUTBOX_NOT_FOUND')
@@ -111,6 +118,7 @@ class AdminOutboxController {
      */
     @Post('/replay-all')
     OkResponse replayAll(@QueryValue(defaultValue = '500') @Min(1L) Integer limit) {
+        access.requireOutboxWrite()
         String tenant = tenantContext.require()
         def dead = outbox.findByTenantIdAndStatusOrderByIdDesc(tenant, OutboxEvent.Status.DEAD, Math.min(limit, 500))
         int ok = 0
@@ -127,6 +135,7 @@ class AdminOutboxController {
     /** 概览：各状态计数，便于看板与告警阈值设定。 */
     @Get('/stats')
     List<Map<String, Object>> stats() {
+        access.requireOutboxRead()
         String tenant = tenantContext.require()
         outbox.countByStatusForTenant(tenant).collect {
             [(it[0] instanceof OutboxEvent.Status ? ((OutboxEvent.Status) it[0]).name() : String.valueOf(it[0])): (it[1] as Number).longValue()]
@@ -135,6 +144,7 @@ class AdminOutboxController {
 
     /** DEAD 事件视图：不回显完整 payload，避免把含 PII 的事件体在列表接口里批量吐出。 */
     @CompileStatic
+    @Serdeable
     static class DeadEventView {
         Long id
         String eventType
@@ -158,6 +168,7 @@ class AdminOutboxController {
     }
 
     @CompileStatic
+    @Serdeable
     static class OutboxEventView {
         Long id
         String tenantId

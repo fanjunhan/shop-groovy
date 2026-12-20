@@ -72,10 +72,14 @@ class LocalSchemaInitializer implements ApplicationEventListener<ApplicationStar
     private void seedDemoData() {
         String hashAdmin = AuthService.hashPassword('admin123')
         String hashCust = AuthService.hashPassword('customer123')
+        String hashOperator = AuthService.hashPassword('operator123')
+        String hashAuditor = AuthService.hashPassword('auditor123')
 
         users.save(new TenantUser('acme-corp', 'admin', hashAdmin, 'ADMIN'))
         users.save(new TenantUser('acme-corp', 'customer', hashCust, 'CUSTOMER'))
-        log.info('seeded tenant_user: acme-corp admin/customer')
+        users.save(new TenantUser('acme-corp', 'operator', hashOperator, 'OPERATOR'))
+        users.save(new TenantUser('acme-corp', 'auditor', hashAuditor, 'AUDITOR'))
+        log.info('seeded tenant_user: acme-corp admin/operator/auditor/customer')
 
         products.save(new Product('acme-corp', 'SKU-001', 'Pro Membership', 9900))
         products.save(new Product('acme-corp', 'SKU-002', 'Starter Kit', 1990))

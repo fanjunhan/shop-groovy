@@ -43,6 +43,33 @@ class AccessControl {
         }
     }
 
+    /** 任意给定角色之一即可，否则 403。 */
+    void requireAnyRole(String errorCode, String message, String... roles) {
+        def user = requireUser()
+        for (String role : roles) {
+            if (role == user.role) return
+        }
+        throw new ApiException.Forbidden(message, errorCode)
+    }
+
+    /** 发件箱只读（DLQ 列表/详情/统计）：ADMIN / OPERATOR / AUDITOR。 */
+    void requireOutboxRead() {
+        requireAnyRole('OUTBOX_ACCESS_REQUIRED', '该操作需要 ADMIN / OPERATOR / AUDITOR 角色',
+                'ADMIN', 'OPERATOR', 'AUDITOR')
+    }
+
+    /** 发件箱人工重放：ADMIN / OPERATOR（AUDITOR 只读）。 */
+    void requireOutboxWrite() {
+        requireAnyRole('OUTBOX_WRITE_FORBIDDEN', '发件箱重放需要 ADMIN 或 OPERATOR 角色',
+                'ADMIN', 'OPERATOR')
+    }
+
+    /** 审计日志查询：ADMIN / AUDITOR（OPERATOR 不可查看审计）。 */
+    void requireAuditRead() {
+        requireAnyRole('AUDIT_ACCESS_FORBIDDEN', '审计日志查询需要 ADMIN 或 AUDITOR 角色',
+                'ADMIN', 'AUDITOR')
+    }
+
     /**
      * 解析本次请求实际使用的 customerId。
      * 普通用户传入的 customerId 必须等于自己的 user_id，否则 403；ADMIN 可指定任意 customerId。
