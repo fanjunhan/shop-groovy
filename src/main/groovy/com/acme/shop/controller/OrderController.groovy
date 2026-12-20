@@ -7,6 +7,7 @@ import com.acme.shop.dto.Page
 import com.acme.shop.dto.RefundView
 import com.acme.shop.error.ApiException
 import com.acme.shop.payment.RefundService
+import com.acme.shop.service.AuditService
 import com.acme.shop.service.OrderQueryService
 import com.acme.shop.service.OrderService
 import com.acme.shop.tenancy.AccessControl
@@ -38,14 +39,16 @@ class OrderController {
     private final OrderQueryService query
     private final OrderService orders
     private final RefundService refunds
+    private final AuditService audit
     private final TenantContext tenantContext
     private final AccessControl access
 
-    OrderController(OrderQueryService query, OrderService orders, RefundService refunds,
+    OrderController(OrderQueryService query, OrderService orders, RefundService refunds, AuditService audit,
                     TenantContext tenantContext, AccessControl access) {
         this.query = query
         this.orders = orders
         this.refunds = refunds
+        this.audit = audit
         this.tenantContext = tenantContext
         this.access = access
     }
@@ -119,7 +122,11 @@ class OrderController {
         def current = query.detail(tenant, orderNo)
         access.assertOwner(current.customerId)
         orders.cancel(tenant, orderNo, why)
-        query.detail(tenant, orderNo)
+        def after = query.detail(tenant, orderNo)
+        def actor = access.requireUser()
+        audit.record(tenant, actor.userId, actor.username, actor.role, 'ORDER_CANCELLED', 'ORDER', orderNo,
+                "reason=${why}; status=${after.status}; customerId=${current.customerId}")
+        after
     }
 
     /**
@@ -132,7 +139,11 @@ class OrderController {
         String tenant = tenantContext.require()
         def current = query.detail(tenant, orderNo)
         access.assertOwner(current.customerId)
-        refunds.refund(tenant, orderNo, reason)
+        def result = refunds.refund(tenant, orderNo, reason)
+        def actor = access.requireUser()
+        audit.record(tenant, actor.userId, actor.username, actor.role, 'REFUND_CREATED', 'REFUND', result.refundNo,
+                "orderNo=${orderNo}; status=${result.status}; amountCents=${result.amountCents}; reason=${result.reason}")
+        result
     }
 
     /** 某订单的退款记录（按 id 倒序）。 */

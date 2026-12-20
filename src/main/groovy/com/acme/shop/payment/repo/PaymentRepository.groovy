@@ -28,25 +28,36 @@ interface PaymentRepository extends CrudRepository<Payment, Long> {
 
     List<Payment> findByTenantIdAndOrderIdOrderByIdDesc(String tenantId, Long orderId)
 
-    /** 用户支付单分页。 */
-    @Query('''SELECT * FROM shop_payment
-              WHERE tenant_id = :tenantId AND customer_id = :customerId
-              ORDER BY id DESC
-              LIMIT :limit OFFSET :offset''')
-    List<Payment> findPageByCustomer(String tenantId, String customerId, int limit, int offset)
-
-    @Query('SELECT COUNT(*) FROM shop_payment WHERE tenant_id = :tenantId AND customer_id = :customerId')
-    long countByTenantIdAndCustomerId(String tenantId, String customerId)
-
-    /** ADMIN 查看本租户全部支付单分页。 */
+    /**
+     * 支付单分页查询：customerId / status / channel / 创建时间窗 [fromTime, toTime) /
+     * payNo、orderNo 模糊搜索（pattern 已转义）均可为空表示不过滤。
+     */
     @Query('''SELECT * FROM shop_payment
               WHERE tenant_id = :tenantId
+                AND (:customerId IS NULL OR customer_id = :customerId)
+                AND (:status IS NULL OR status = :status)
+                AND (:channel IS NULL OR channel = :channel)
+                AND created_at >= :fromTime AND created_at < :toTime
+                AND (:payNoPattern IS NULL OR LOWER(pay_no) LIKE :payNoPattern ESCAPE '\\')
+                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')
               ORDER BY id DESC
               LIMIT :limit OFFSET :offset''')
-    List<Payment> findPageByTenant(String tenantId, int limit, int offset)
+    List<Payment> searchPage(String tenantId, @Nullable String customerId, @Nullable String status,
+                             @Nullable String channel, Instant fromTime, Instant toTime,
+                             @Nullable String payNoPattern, @Nullable String orderNoPattern,
+                             int limit, int offset)
 
-    @Query('SELECT COUNT(*) FROM shop_payment WHERE tenant_id = :tenantId')
-    long countByTenantId(String tenantId)
+    @Query('''SELECT COUNT(*) FROM shop_payment
+              WHERE tenant_id = :tenantId
+                AND (:customerId IS NULL OR customer_id = :customerId)
+                AND (:status IS NULL OR status = :status)
+                AND (:channel IS NULL OR channel = :channel)
+                AND created_at >= :fromTime AND created_at < :toTime
+                AND (:payNoPattern IS NULL OR LOWER(pay_no) LIKE :payNoPattern ESCAPE '\\')
+                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')''')
+    long countSearch(String tenantId, @Nullable String customerId, @Nullable String status,
+                     @Nullable String channel, Instant fromTime, Instant toTime,
+                     @Nullable String payNoPattern, @Nullable String orderNoPattern)
 
     /** 订单当前是否有可支付的单。业务规则：只允许一条 PENDING。 */
     @Query('''SELECT COUNT(*) FROM shop_payment

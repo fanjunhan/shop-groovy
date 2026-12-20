@@ -7,12 +7,14 @@ import com.acme.shop.dto.Page
 import com.acme.shop.dto.PaymentView
 import com.acme.shop.dto.RetryPaymentRequest
 import com.acme.shop.error.ApiException
+import com.acme.shop.payment.Payment
 import com.acme.shop.payment.PaymentService
 import com.acme.shop.payment.channel.CallbackResult
 import com.acme.shop.payment.channel.ChannelRouter
 import com.acme.shop.payment.channel.ChargeResult
 import com.acme.shop.tenancy.AccessControl
 import com.acme.shop.tenancy.TenantContext
+import com.acme.shop.web.QueryParams
 import groovy.transform.CompileStatic
 import io.micronaut.core.annotation.Nullable
 import io.micronaut.http.HttpRequest
@@ -56,14 +58,30 @@ class PaymentController {
         this.access = access
     }
 
-    /** 支付单列表：普通用户固定查自己；ADMIN 可按 customerId 过滤或查看租户全部。 */
+    /**
+     * 支付单列表：普通用户固定查自己；ADMIN 可按 customerId 过滤或查看租户全部。
+     * 支持组合筛选：status（状态名）、channel（渠道标识，不区分大小写）、
+     * from/to（创建时间窗，左闭右开，ISO-8601 或毫秒时间戳）、payNo/orderNo（单号模糊匹配，不区分大小写）。
+     */
     @Get
     Page<PaymentView> list(@QueryValue @Nullable String customerId,
+                           @QueryValue @Nullable String status,
+                           @QueryValue @Nullable String channel,
+                           @QueryValue @Nullable String from,
+                           @QueryValue @Nullable String to,
+                           @QueryValue @Nullable String payNo,
+                           @QueryValue @Nullable String orderNo,
                            @QueryValue(defaultValue = '0') @Min(0L) Integer page,
                            @QueryValue(defaultValue = '20') @Min(1L) @Max(100L) Integer size) {
         String tenant = tenantContext.require()
         String scope = access.resolveCustomerScope(customerId)
-        payments.list(tenant, scope, page ?: 0, size ?: 20)
+        Payment.Status statusFilter = QueryParams.parseEnum(status, Payment.Status, 'INVALID_PAYMENT_STATUS', '支付单状态')
+        def fromTime = QueryParams.parseTime(from, 'from')
+        def toTime = QueryParams.parseTime(to, 'to')
+        if (fromTime != null && toTime != null && fromTime.isAfter(toTime)) {
+            throw new ApiException.BadRequest('from 不能晚于 to', 'INVALID_TIME_RANGE')
+        }
+        payments.list(tenant, scope, statusFilter, channel, fromTime, toTime, payNo, orderNo, page ?: 0, size ?: 20)
     }
 
     /** 查询支付单。普通用户只能查看自己的支付单，ADMIN 可查看本租户任意支付单。 */

@@ -52,6 +52,7 @@ class AuthService {
     private final TenantUserRepository users
     private final RefreshTokenRepository refreshTokens
     private final TransactionOperations transactionOperations
+    private final AuditService audit
     private final String jwtSecret
     private final long accessTokenTtlSeconds
     private final long refreshTokenTtlSeconds
@@ -59,12 +60,14 @@ class AuthService {
     AuthService(TenantUserRepository users,
                 RefreshTokenRepository refreshTokens,
                 TransactionOperations transactionOperations,
+                AuditService audit,
                 @Value('${shop.auth.jwt-secret:local-dev-secret-change-me-32chars-minimum!!}') String jwtSecret,
                 @Value('${shop.auth.access-token-ttl:3600}') long accessTokenTtlSeconds,
                 @Value('${shop.auth.refresh-token-ttl:2592000}') long refreshTokenTtlSeconds) {
         this.users = users
         this.refreshTokens = refreshTokens
         this.transactionOperations = transactionOperations
+        this.audit = audit
         this.jwtSecret = jwtSecret
         this.accessTokenTtlSeconds = accessTokenTtlSeconds
         this.refreshTokenTtlSeconds = refreshTokenTtlSeconds
@@ -94,6 +97,8 @@ class AuthService {
         users.updateLogin(user.id, Instant.now())
 
         log.info('login success tenant={} user={} role={}', user.tenantId, user.username, user.role)
+        audit.record(user.tenantId, String.valueOf(user.id), user.username, user.role,
+                'AUTH_LOGIN_SUCCESS', 'SESSION', String.valueOf(user.id), 'access+refresh issued')
         new LoginResponse(token, accessTokenTtlSeconds, String.valueOf(user.id), user.username, user.role,
                 refresh.raw, refreshTokenTtlSeconds)
     }
@@ -118,6 +123,9 @@ class AuthService {
         if (row.revokedAt != null) {
             refreshTokens.revokeFamily(row.familyId, now)
             log.warn('refresh token reuse detected tenant={} userId={} family={}', row.tenantId, row.userId, row.familyId)
+            audit.record(row.tenantId, row.userId != null ? String.valueOf(row.userId) : null, null, null,
+                    'AUTH_REFRESH_REUSE_DETECTED', 'SESSION', row.userId != null ? String.valueOf(row.userId) : null,
+                    "family=${row.familyId} revoked")
             throw new ApiException.Unauthorized('refresh token 已失效或被重复使用，请重新登录', 'REFRESH_TOKEN_REUSED')
         }
         if (!row.expiresAt.isAfter(now)) {
@@ -157,12 +165,15 @@ class AuthService {
             throw new ApiException.Unauthorized('需要有效的用户会话', 'AUTH_REQUIRED')
         }
         Instant now = Instant.now()
+        TenantUser actor = users.findByTenantIdAndId(tenantId, uid).orElse(null)
         transactionOperations.executeWrite { status ->
             users.bumpTokenVersion(tenantId, uid, now)
             refreshTokens.revokeAllByUser(tenantId, uid, now)
             true
         }
         log.info('logout tenant={} userId={}', tenantId, uid)
+        audit.record(tenantId, String.valueOf(uid), actor?.username, actor?.role,
+                'AUTH_LOGOUT', 'SESSION', String.valueOf(uid), 'all access+refresh tokens revoked')
     }
 
     /** 给明文密码打 BCrypt hash（注册/创建用户时用）。 */

@@ -1,11 +1,11 @@
-# micronaut-groovy-shop v3.8
+# micronaut-groovy-shop v4.0
 
-基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、订单/支付单查询与取消、售后退款、对账、事务性发件箱、SQS 事件消费和 JWT 身份授权（refresh token 轮换 / 登出与禁用即时失效）。
+基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、订单/支付单/退款单查询与取消、售后退款、对账、事务性发件箱、SQS 事件消费、操作审计日志和 JWT 身份授权（refresh token 轮换 / 登出与禁用即时失效）。
 
 当前代码已在 Windows / JDK 25 下完成构建和 HTTP 链路验证：
 
 ```text
-14 个 Spock Suite，115 个测试（默认 H2 107 个通过；8 个 PostgreSQL 集成测试在 Docker/外部 PostgreSQL 可用时执行）
+15 个 Spock Suite，120 个测试（默认 H2 111 个通过；9 个 PostgreSQL 集成测试在 Docker/外部 PostgreSQL 可用时执行）
 ```
 
 ## 核心能力
@@ -22,7 +22,8 @@
 | 事件消费闭环 | `SqsEventConsumer` + `EventDispatcher` + 消费去重 + DLQ | 至少一次投递下的重复消费、失败重试与毒消息隔离 |
 | 数据库迁移与方言兼容 | Flyway `V1__baseline.sql` + Repository `Dialect.ANSI` | 生产 PostgreSQL 自动迁移；H2 与 PostgreSQL 共用一套双引号 SQL |
 | 订单与对账 | `PENDING_STOCK` + `StockReservation` + `OrderReconciliationJob` | 进程崩溃后留下已扣库存的孤儿订单 |
-| 订单/支付单查询与取消 | `OrderController` + `OrderQueryService` + `PaymentService.list` | 用户侧订单列表/详情/取消与支付单列表，按 JWT 归属过滤并分页（ADMIN 可代查全部）；订单列表支持状态、创建时间窗、订单号模糊搜索组合筛选 |
+| 订单/支付单/退款单查询与取消 | `OrderController` + `OrderQueryService` + `PaymentController` + `RefundController` + `RefundQueryService` | 用户侧订单列表/详情/取消、支付单列表与退款单列表/详情，按 JWT 归属过滤并分页（ADMIN 可代查全部）；订单/支付单/退款单列表均支持状态、创建时间窗、单号模糊搜索组合筛选，支付单另支持渠道筛选 |
+| 操作审计日志 | `AuditService` + `AuditLogController` + `audit_log` 表 | 记录登录成功、登出、refresh token 复用检测、订单取消、退款发起、发件箱人工重放；ADMIN 可按操作人/动作/资源/时间窗查询，强制租户隔离；写入 best-effort，失败只记日志不阻断主业务 |
 | 售后退款 | `RefundService` + `Refund` + 渠道 `refund` SPI | PAID 订单全额退款：订单 `PAID→REFUNDING→REFUNDED` 条件抢占、事务外调渠道、成功回补库存并写台账与 `refund.succeeded`/`refund.failed` 事件，失败回滚 `PAID` 可重试，重复请求幂等 |
 | 支付域 | `PaymentService` + 渠道路由 + 回调回执 + 资金台账 | 重复回调、金额不符、回调丢失、重复退款与失败重试 |
 | 指标降基数 | `ObservabilitySupport` | 避免把 tenantId 作为全局指标维度导致 CloudWatch 费用膨胀 |
@@ -213,6 +214,7 @@ curl.exe http://localhost:8080/api/catalog -H "X-Tenant-Id: acme-corp"
 | `GET /api/orders`、`GET /api/payments` | 普通用户固定只查自己的 `customerId`，传他人 `customerId` 返回 403；ADMIN 可按 `customerId` 过滤，不传则查本租户全部 |
 | `GET /api/orders/{orderNo}`、`POST /api/orders/{orderNo}/cancel` | 按订单实际归属校验：普通用户只能访问/取消自己的订单，ADMIN 可代查/代取消 |
 | `POST /api/orders/{orderNo}/refund`、`GET /api/orders/{orderNo}/refunds` | 普通用户只能对自己的订单发起/查看退款，ADMIN 可代操作 |
+| `GET /api/refunds`、`GET /api/refunds/{refundNo}` | 按退款单实际归属校验：普通用户只能查看自己的退款单，ADMIN 可按 `customerId` 过滤或查看租户全部 |
 | `POST /api/catalog`、`POST /api/inventory/{id}/seed` | 仅 ADMIN 可调用 |
 
 JWT 使用 HS256，claims 包含 `iss=shop-groovy`、`exp`、`jti`、`tenant_id`、`user_id`、`username`、`role` 和 `tv`（`token_version`）。TenantFilter 验签并校验过期时间/签发者后，会按 `tenant_id + user_id` 查询用户，要求用户仍启用且 `tv` 等于库内 `token_version`；登出、修改版本或禁用用户后旧 access token 立即返回 `401`。普通用户访问管理端点返回 `403`。
@@ -255,7 +257,9 @@ refresh token 为 32 字节随机串（库内仅存 SHA-256 哈希），每次�
 | POST | `/api/orders/{orderNo}/cancel?reason=USER_CANCEL` | 取消订单（校验归属，关闭支付单、释放库存、写取消事件；重复取消 409） |
 | POST | `/api/orders/{orderNo}/refund?reason=USER_REFUND` | 订单全额退款（仅 PAID 订单；幂等：已退款返回最近成功退款单，处理中 409；成功回补库存，失败回滚 PAID 可重试） |
 | GET | `/api/orders/{orderNo}/refunds` | 某订单的退款记录列表（按 id 倒序） |
-| GET | `/api/payments?customerId=&page=0&size=20` | 支付单列表（分页，`size` 最大 100；归属规则同订单列表） |
+| GET | `/api/payments?customerId=&status=&channel=&from=&to=&payNo=&orderNo=&page=0&size=20` | 支付单列表（分页，`size` 最大 100；支持状态、渠道、创建时间窗、支付单号/订单号模糊搜索组合筛选；归属规则同订单列表） |
+| GET | `/api/refunds?customerId=&status=&from=&to=&orderNo=&payNo=&page=0&size=20` | 退款单列表（分页，`size` 最大 100；支持状态、创建时间窗、订单号/支付单号模糊搜索组合筛选；归属规则同订单列表） |
+| GET | `/api/refunds/{refundNo}` | 退款单详情（普通用户只能查自己的，ADMIN 可代查） |
 | GET | `/api/payments/{payNo}` | 查询支付单 |
 | POST | `/api/payments/{payNo}/charge` | 预下单 / 获取唤起凭据 |
 | POST | `/api/payments/{payNo}/backfill` | 主动向渠道查单并回填 |
@@ -268,8 +272,12 @@ refresh token 为 32 字节随机串（库内仅存 SHA-256 哈希），每次�
 | POST | `/admin/outbox/{id}/replay` | 重放事件；`forceSettled=true` 可重放 SENT |
 | POST | `/admin/outbox/replay-all?limit=500` | 批量重放 DEAD 事件 |
 | GET | `/admin/outbox/stats` | 按状态统计 |
+| GET | `/admin/audit-logs?actorUserId=&action=&resourceType=&resourceId=&from=&to=&page=0&size=20` | 审计日志列表（仅 ADMIN；精确筛选 + 时间窗 + 分页） |
+| GET | `/admin/audit-logs/{id}` | 审计日志详情（仅 ADMIN，跨租户返回 404） |
 
 `/admin/outbox/{id}`、`/replay` 等路径需替换 `{id}` 为实际事件 ID。审计日志记录 JWT 中的用户，不信任 `X-Admin-User`。
+
+审计动作：`AUTH_LOGIN_SUCCESS`、`AUTH_LOGOUT`、`AUTH_REFRESH_REUSE_DETECTED`、`ORDER_CANCELLED`、`REFUND_CREATED`、`OUTBOX_REPLAY`、`OUTBOX_REPLAY_ALL`。
 
 ### MOCK 回调
 
@@ -309,9 +317,10 @@ X-Mock-Sign = sha256Hex(rawBody + "|mock-secret")
 | `OrderQuerySpec` | 订单列表归属过滤与分页、按状态/创建时间窗/订单号搜索组合筛选与非法参数 400、LIKE 通配符转义、订单详情与订单项、跨用户 403/不存在 404、用户与 ADMIN 取消（关支付单/释放库存/重复取消 409/超长原因 400）、支付单列表归属与 ADMIN 过滤 |
 | `EventConsumerSpec` | EventBridge envelope / 直投 JSON 解析、重复事件幂等跳过、租户隔离、非法消息抛错 |
 | `SqsEventConsumerSpec` | 成功才 ack 删除、失败保留给重投/DLQ、长轮询异常处理、配置校验 |
-| `RefundFlowSpec` | 全额退款成功（订单 REFUNDED/台账/库存回补/`refund.succeeded`）、重复退款幂等、跨用户 403/未支付 409/原因过长 400/ADMIN 代退款、渠道失败回滚 PAID 并重试成功、并发退款只成功一次、超时 PENDING 退款经补偿任务成功/失败回滚、超长渠道报文截断到列宽内 |
+| `RefundFlowSpec` | 全额退款成功（订单 REFUNDED/台账/库存回补/`refund.succeeded`）、重复退款幂等、跨用户 403/未支付 409/原因过长 400/ADMIN 代退款、渠道失败回滚 PAID 并重试成功、并发退款只成功一次、超时 PENDING 退款经补偿任务成功/失败回滚、超长渠道报文截断到列宽内、支付单/退款单列表筛选与参数校验 |
 | `TenantFilterSpec` | 用户复核查询异常返回 503 `AUTH_BACKEND_UNAVAILABLE` 而非 401、userId 非法/用户不存在/禁用/`token_version` 不一致/缺少 tv 返回 401、校验通过放行 |
-| `PostgresIntegrationSpec` | 真实 PostgreSQL：Flyway V1~V4 迁移与历史记录、部分唯一索引、订单幂等、并发下单不超卖、多线程 outbox 认领不重复不丢失、订单/支付单分页查询、筛选与取消、全额退款回补库存与悬挂退款补偿收敛、refresh token 轮换/复用吊销/登出版本号 |
+| `PostgresIntegrationSpec` | 真实 PostgreSQL：Flyway V1~V6 迁移与历史记录、部分唯一索引、订单幂等、并发下单不超卖、多线程 outbox 认领不重复不丢失、订单/支付单/退款单分页查询与筛选、取消、全额退款回补库存与悬挂退款补偿收敛、refresh token 轮换/复用吊销/登出版本号、审计日志写入与筛选查询 |
+| `AuditLogSpec` | 登录成功/登出/refresh token 复用写入审计日志、仅 ADMIN 可查询（普通用户 403）、订单取消与发件箱重放审计、筛选/详情/400/404 |
 
 默认测试使用 H2 内存库（`MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE`），Repository 统一使用 `Dialect.ANSI`，生成的双引号小写标识符同时兼容 H2 与 PostgreSQL。
 
@@ -379,7 +388,7 @@ $env:TEST_PG_PASSWORD = 'your-password'
 2. 本地默认使用 H2：`schema-generate=create-drop` + `LocalSchemaInitializer` 补建原生 SQL 表并写入演示数据；`schema.sql` 仅作为本地/参考 DDL，不参与 Flyway。
 3. AWS 环境（`application-aws.yml`）已设置 `schema-generate=none`、`dialect=POSTGRES` 并开启 `flyway.enabled=true`；应用启动时在 DataSource 就绪前执行 Flyway。
 4. `V1__baseline.sql` 全部使用 `IF NOT EXISTS`，并配合 `baseline-on-migrate=true`、`baseline-version=0`：存量库首次接入 Flyway 时会以版本 0 建立基线，再幂等补齐缺失表、索引和 `shop_order.idem_owner/cancel_reason` 字段。
-5. 后续结构变更请新增 `V2__xxx.sql`，不要修改已在生产执行过的 `V1`；迁移脚本需保持幂等或在升级前评估锁表风险。当前已有 `V2__order_search_indexes.sql`（订单列表筛选索引）、`V3__refund.sql`（`shop_refund` 表与唯一索引）与 `V4__auth_refresh.sql`（`tenant_user.token_version`、`refresh_token` 表与索引）。
+5. 后续结构变更请新增 `V2__xxx.sql`，不要修改已在生产执行过的 `V1`；迁移脚本需保持幂等或在升级前评估锁表风险。当前已有 `V2__order_search_indexes.sql`（订单列表筛选索引）、`V3__refund.sql`（`shop_refund` 表与唯一索引）、`V4__auth_refresh.sql`（`tenant_user.token_version`、`refresh_token` 表与索引）、`V5__payment_refund_query_indexes.sql`（支付单/退款单列表筛选与搜索索引）与 `V6__audit_log.sql`（`audit_log` 表与查询索引）。
 6. 上线初期建议先将 `shop.reconciliation.dry-run` 设为 `true`，观察孤儿订单命中量后再开启实际释放。
 7. 使用 DynamoDB 幂等存储前先建表；使用 EventBridge 前确认 ECS Task Role 具备 `events:PutEvents`、`sqs:ReceiveMessage/DeleteMessage/GetQueueAttributes` 权限，并在 EventBridge 规则目标上配置 SQS 主队列与 redrive policy（`maxReceiveCount` → DLQ），同时配置数据库、密钥、CloudWatch 等最小权限。
 8. 生产必须：
@@ -392,12 +401,12 @@ $env:TEST_PG_PASSWORD = 'your-password'
 ## 当前已知边界
 
 - 购物车/订单路径中的 `customerId` 已强制等于当前 JWT `user_id`（ADMIN 例外）；演示种子用户 `customer` 的 JWT `user_id` 为 `2`，调用时路径需使用 `2` 或改用 ADMIN 联调。
-- 订单列表支持状态、创建时间窗、订单号模糊搜索（`orderNo` 长度上限 64）及组合筛选；支付单列表当前仍仅支持按客户分页，未提供状态/时间筛选。订单号模糊搜索使用 `%...%` 包含匹配，无法命中普通 B-Tree 索引，大表场景后续可评估 PostgreSQL trigram 索引或改为前缀搜索。
+- 订单/支付单/退款单列表均支持状态、创建时间窗、单号模糊搜索（单号条件长度上限 64）及组合筛选，支付单额外支持渠道筛选；退款单提供 `GET /api/refunds` 与详情接口。单号模糊搜索使用 `%...%` 包含匹配，无法命中普通 B-Tree 索引，大表场景后续可评估 PostgreSQL trigram 索引或改为前缀搜索。
 - 认证已支持 refresh token 轮换、复用检测与登出/禁用即时失效；TenantFilter 会对每个已认证请求查询一次 `tenant_user` 校验 `token_version` 与 `active`（按主键 + tenant，后续高并发可加本地/Redis 缓存），该查询遇到数据库异常时返回 503 `AUTH_BACKEND_UNAVAILABLE`（不再伪装成 401），refresh token 表暂未做过期自动清理（可定时清理 `expires_at < now` 的历史行）。
 - 支付回调已按 `payNo` 反查唯一租户；若历史数据出现跨租户同号，回调会被拒绝（`PAYMENT_TENANT_AMBIGUOUS`），需人工排查。
 - 本地 JDBC 购物车按“租户 + 客户 + 商品”存储；DynamoDB 购物车的同一商品数量使用原子 ADD，不同商品仍需注意整项覆盖语义。
 - 事件消费闭环已实现：`OutboxRelay → EventBridge → SQS → SqsEventConsumer → EventDispatcher → OrderPlacedConsumer`，消费幂等支持 JDBC（本地/测试）和 DynamoDB（生产），失败消息不 ack 由队列重投并进入 DLQ。EventBridge 规则目标与 DLQ redrive policy 仍由部署侧 IaC 配置；当前只有 `order.placed` 处理器示例，其他事件类型需新增 `DomainEventHandler` 并注册。
 - DynamoDB 幂等存储的过期租约扫描使用全表扫描，仅适合低频场景；数据量增大后应改为 GSI 或分区扫描。
-- 管理端点目前只有统一 ADMIN 角色，没有更细粒度的权限（如只读、重放、审计查看）。
+- 管理端点目前只有统一 ADMIN 角色，没有更细粒度的权限（如只读、独立重放角色）；审计日志已落库（`audit_log`）并支持 ADMIN 查询，但写入为 best-effort（失败只记日志不阻断业务），登录失败、权限拒绝、管理端只读查询等事件尚未纳入审计；`audit_log` 暂未做历史归档/清理。
 - 退款当前仅支持订单**全额退款**（不支持部分金额/部分商品退款），且只接受 `PAID` 订单；`FULFILLED` 订单退款、渠道退款异步回调对账、`ORDER_DEAD_NEEDS_REFUND` 场景自动退款尚未接入，仍需人工或后续扩展。`RefundReconciliationJob` 会定时扫描超过宽限期的 PENDING 退款单，按同一 `refundNo` 幂等重试渠道并完成订单/库存/台账/事件收尾（`shop.refund.recovery.*` 可调开关、宽限期、间隔与批量）。历史「取消 PAID 订单」接口不触发渠道退款，已支付订单退款请使用 `/api/orders/{orderNo}/refund`。
 - 退款库存回补针对 `COMMITTED` 预留执行 `COMMITTED→RELEASED` 并按桶回补；本地 H2 的 `cart_item`/`idempotency_record` 为原生 SQL 表，不随 `schema-generate=create-drop` 重建，跨 Spec 可能残留同 `customerId` 的购物车行（测试中需按客户清理）。

@@ -29,6 +29,35 @@ interface RefundRepository extends CrudRepository<Refund, Long> {
               LIMIT :limit''')
     List<Refund> findPendingCreatedBefore(Instant cutoff, int limit)
 
+    /**
+     * 退款单分页查询：customerId / status / 创建时间窗 [fromTime, toTime) /
+     * orderNo、payNo 模糊搜索（pattern 已转义）均可为空表示不过滤。
+     */
+    @Query('''SELECT * FROM shop_refund
+              WHERE tenant_id = :tenantId
+                AND (:customerId IS NULL OR customer_id = :customerId)
+                AND (:status IS NULL OR status = :status)
+                AND created_at >= :fromTime AND created_at < :toTime
+                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')
+                AND (:payNoPattern IS NULL OR LOWER(pay_no) LIKE :payNoPattern ESCAPE '\\')
+              ORDER BY id DESC
+              LIMIT :limit OFFSET :offset''')
+    List<Refund> searchPage(String tenantId, @Nullable String customerId, @Nullable String status,
+                            Instant fromTime, Instant toTime,
+                            @Nullable String orderNoPattern, @Nullable String payNoPattern,
+                            int limit, int offset)
+
+    @Query('''SELECT COUNT(*) FROM shop_refund
+              WHERE tenant_id = :tenantId
+                AND (:customerId IS NULL OR customer_id = :customerId)
+                AND (:status IS NULL OR status = :status)
+                AND created_at >= :fromTime AND created_at < :toTime
+                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')
+                AND (:payNoPattern IS NULL OR LOWER(pay_no) LIKE :payNoPattern ESCAPE '\\')''')
+    long countSearch(String tenantId, @Nullable String customerId, @Nullable String status,
+                     Instant fromTime, Instant toTime,
+                     @Nullable String orderNoPattern, @Nullable String payNoPattern)
+
     /** PENDING → SUCCEEDED。 */
     @Query('''UPDATE shop_refund
               SET status = 'SUCCEEDED', channel_refund_no = :channelRefundNo, failure_message = NULL,

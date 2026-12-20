@@ -153,11 +153,13 @@ class PostgresIntegrationSpec extends Specification {
         history.any { it.version == '2' && it.success == true }
         history.any { it.version == '3' && it.success == true }
         history.any { it.version == '4' && it.success == true }
+        history.any { it.version == '5' && it.success == true }
+        history.any { it.version == '6' && it.success == true }
         tables.containsAll([
                 'product', 'inventory_item', 'shop_order', 'order_item', 'cart_item',
                 'stock_reservation', 'idempotency_record', 'outbox_event',
                 'shop_payment', 'payment_callback_receipt', 'payment_ledger', 'shop_refund',
-                'tenant_user', 'refresh_token', 'event_consume_record'
+                'tenant_user', 'refresh_token', 'event_consume_record', 'audit_log'
         ])
     }
 
@@ -307,6 +309,13 @@ class PostgresIntegrationSpec extends Specification {
         def all = tenantContext().runAs(tenant) { orderQuery.list(tenant, null, 0, 20) }
         def detail = tenantContext().runAs(tenant) { orderQuery.detail(tenant, o1.orderNo) }
         def payPage = tenantContext().runAs(tenant) { payments.list(tenant, 'c1', 0, 10) }
+        def pendingPay = tenantContext().runAs(tenant) {
+            payments.list(tenant, 'c1', com.acme.shop.payment.Payment.Status.PENDING, 'mock',
+                    null, null, null, null, 0, 10)
+        }
+        def byPayNo = tenantContext().runAs(tenant) {
+            payments.list(tenant, 'c1', null, null, null, null, o2.payNo.toLowerCase(), o2.orderNo, 0, 10)
+        }
         def cancelled = tenantContext().runAs(tenant) { orders.cancel(tenant, o1.orderNo, 'USER_CANCEL') }
         def cancelledOnly = tenantContext().runAs(tenant) {
             orderQuery.list(tenant, 'c1', Order.Status.CANCELLED, null, null, null, 0, 10)
@@ -327,6 +336,9 @@ class PostgresIntegrationSpec extends Specification {
         detail.items[0].qty == 1
         payPage.total == 2
         (payPage.items*.orderNo as List).containsAll([o1.orderNo, o2.orderNo])
+        pendingPay.total == 2
+        byPayNo.total == 1
+        byPayNo.items[0].payNo == o2.payNo
         cancelled.status == 'CANCELLED'
         tenantContext().runAs(tenant) { orderQuery.detail(tenant, o1.orderNo).status == 'CANCELLED' }
         cancelledOnly.total == 1
@@ -380,6 +392,17 @@ class PostgresIntegrationSpec extends Specification {
             orderRepo.findByTenantIdAndOrderNo(tenant, order.orderNo).get().status == Order.Status.REFUNDED
         }
         afterRefund == 100
+
+        when: '退款单列表按状态/单号/时间筛选在 PostgreSQL 上正常'
+        com.acme.shop.payment.RefundQueryService refundQuery = ctx.getBean(com.acme.shop.payment.RefundQueryService)
+        def refundPage = tenantContext().runAs(tenant) {
+            refundQuery.list(tenant, 'c1', com.acme.shop.payment.Refund.Status.SUCCEEDED,
+                    null, null, order.orderNo, order.payNo.toLowerCase(), 0, 10)
+        }
+
+        then:
+        refundPage.total == 1
+        refundPage.items[0].refundNo == refund.refundNo
 
         when: '模拟事务 A 后崩溃留下的悬挂退款（REFUNDING + PENDING），由补偿任务在 PG 上收敛'
         def stuckOrder = tenantContext().runAs(tenant) {
@@ -444,5 +467,27 @@ class PostgresIntegrationSpec extends Specification {
         then:
         afterLogout == 'REFRESH_TOKEN_REUSED'
         userRepo.findByTenantIdAndUsername(tenant, username).get().tokenVersion == 1
+    }
+
+    def 'PostgreSQL 上审计日志写入与筛选查询正常'() {
+        given:
+        String tenant = "pg-audit-${RUN_ID}"
+        com.acme.shop.service.AuditService audit = ctx.getBean(com.acme.shop.service.AuditService)
+
+        when:
+        audit.record(tenant, '7', 'auditor', 'ADMIN', 'ORDER_CANCELLED', 'ORDER', "SO-${RUN_ID}", 'reason=test')
+        audit.record(tenant, '8', 'customer', 'CUSTOMER', 'AUTH_LOGIN_SUCCESS', 'SESSION', '8', 'access+refresh issued')
+        def filtered = audit.list(tenant, null, 'order_cancelled', 'order', "SO-${RUN_ID}",
+                null, null, 0, 10)
+        def all = audit.list(tenant, null, null, null, null, null, null, 0, 10)
+        def detail = audit.detail(tenant, filtered.items[0].id)
+
+        then:
+        filtered.total == 1
+        filtered.items[0].action == 'ORDER_CANCELLED'
+        filtered.items[0].actorUsername == 'auditor'
+        filtered.items[0].detail == 'reason=test'
+        all.total == 2
+        detail.action == 'ORDER_CANCELLED'
     }
 }

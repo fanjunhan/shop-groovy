@@ -4,6 +4,7 @@ import com.acme.shop.domain.OutboxEvent
 import com.acme.shop.dto.OkResponse
 import com.acme.shop.error.ApiException
 import com.acme.shop.repo.OutboxRepository
+import com.acme.shop.service.AuditService
 import com.acme.shop.tenancy.TenantContext
 import com.acme.shop.tenancy.UserContext
 import groovy.transform.CompileStatic
@@ -39,11 +40,14 @@ class AdminOutboxController {
     private static final log = LoggerFactory.getLogger(AdminOutboxController)
 
     private final OutboxRepository outbox
+    private final AuditService audit
     private final TenantContext tenantContext
     private final UserContext userContext
 
-    AdminOutboxController(OutboxRepository outbox, TenantContext tenantContext, UserContext userContext) {
+    AdminOutboxController(OutboxRepository outbox, AuditService audit,
+                          TenantContext tenantContext, UserContext userContext) {
         this.outbox = outbox
+        this.audit = audit
         this.tenantContext = tenantContext
         this.userContext = userContext
     }
@@ -94,6 +98,10 @@ class AdminOutboxController {
         }
         log.warn('[AUDIT] outbox replay tenant={} id={} type={} aggregate={} by={} prevStatus={} error={}',
                 tenant, id, e.eventType, e.aggregateId, operator(), e.status, e.lastError)
+        def actor = userContext.get()
+        audit.record(tenant, actor?.userId, actor?.username, actor?.role, 'OUTBOX_REPLAY', 'OUTBOX',
+                String.valueOf(id),
+                "eventType=${e.eventType}; aggregate=${e.aggregateType}:${e.aggregateId}; prevStatus=${e.status}; forceSettled=${forceSettled}; error=${e.lastError}")
         HttpResponse.accepted().body(OkResponse.of("事件 $id 已重新入队"))
     }
 
@@ -110,6 +118,9 @@ class AdminOutboxController {
             ok += outbox.requeue(e.id)
         }
         log.warn('[AUDIT] outbox replay-all tenant={} count={}/{} by={}', tenant, ok, dead.size(), operator())
+        def actor = userContext.get()
+        audit.record(tenant, actor?.userId, actor?.username, actor?.role, 'OUTBOX_REPLAY_ALL', 'OUTBOX',
+                null, "requeued=${ok}/${dead.size()}")
         OkResponse.of("已重新入队 $ok 条 DEAD 事件")
     }
 

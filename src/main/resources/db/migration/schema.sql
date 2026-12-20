@@ -242,6 +242,16 @@ CREATE TABLE IF NOT EXISTS shop_refund (
 );
 CREATE INDEX IF NOT EXISTS idx_refund_order ON shop_refund(tenant_id, order_id, id DESC);
 
+-- v3.9 列表筛选与搜索索引
+CREATE INDEX IF NOT EXISTS idx_payment_tenant_created ON shop_payment(tenant_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_payment_tenant_customer_created ON shop_payment(tenant_id, customer_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_payment_tenant_status ON shop_payment(tenant_id, status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_payment_tenant_channel ON shop_payment(tenant_id, channel, id DESC);
+CREATE INDEX IF NOT EXISTS idx_refund_tenant_created ON shop_refund(tenant_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_refund_tenant_customer_created ON shop_refund(tenant_id, customer_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_refund_tenant_status ON shop_refund(tenant_id, status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_refund_pay_no ON shop_refund(tenant_id, pay_no, id DESC);
+
 -- H2 不支持部分索引（WHERE 子句），上面两条在 H2 下会建全量唯一索引或报错，
 -- 属预期差异：本地测试依赖实体层校验兜底，生产 PostgreSQL 才有真正的部分索引语义。
 -- PostgreSQL 侧建议追加：
@@ -310,4 +320,25 @@ CREATE TABLE IF NOT EXISTS refresh_token (
 );
 CREATE INDEX IF NOT EXISTS idx_refresh_user ON refresh_token(tenant_id, user_id, id);
 CREATE INDEX IF NOT EXISTS idx_refresh_family ON refresh_token(family_id);
+
+-- ============================================================
+-- v4.0 新增：操作审计日志
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id       VARCHAR(32)   NOT NULL,
+  actor_user_id   VARCHAR(64),
+  actor_username  VARCHAR(128),
+  actor_role      VARCHAR(32),
+  action          VARCHAR(64)   NOT NULL,
+  resource_type   VARCHAR(32)   NOT NULL,
+  resource_id     VARCHAR(128),
+  detail          VARCHAR(1000),
+  created_at      TIMESTAMP     DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_audit_tenant_created ON audit_log(tenant_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_tenant_action_created ON audit_log(tenant_id, action, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_tenant_actor_created ON audit_log(tenant_id, actor_user_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_tenant_resource ON audit_log(tenant_id, resource_type, resource_id, id DESC);
 

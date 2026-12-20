@@ -409,17 +409,45 @@ class PaymentService {
     }
 
     /** 支付单分页查询。customerId 为空表示 ADMIN 查看本租户全部。 */
+    private static final int MAX_PAGE_SIZE = 100
+    private static final int MAX_NO_QUERY = 64
+    private static final int MAX_CHANNEL_LENGTH = 24
+    private static final Instant MIN_TIME = Instant.EPOCH
+    private static final Instant MAX_TIME = Instant.parse('9999-12-31T23:59:59Z')
+
     Page<PaymentView> list(String tenantId, @io.micronaut.core.annotation.Nullable String customerId,
                            int page, int size) {
+        list(tenantId, customerId, null, null, null, null, null, null, page, size)
+    }
+
+    /**
+     * 支付单分页筛选查询：状态、渠道、创建时间窗 [from, to)、支付单号/订单号模糊搜索组合过滤。
+     * customerId 为空表示 ADMIN 查看本租户全部；普通用户的 customerId 由 Controller 通过 AccessControl 固定。
+     */
+    Page<PaymentView> list(String tenantId, @io.micronaut.core.annotation.Nullable String customerId,
+                           @io.micronaut.core.annotation.Nullable Payment.Status status,
+                           @io.micronaut.core.annotation.Nullable String channel,
+                           @io.micronaut.core.annotation.Nullable Instant from,
+                           @io.micronaut.core.annotation.Nullable Instant to,
+                           @io.micronaut.core.annotation.Nullable String payNo,
+                           @io.micronaut.core.annotation.Nullable String orderNo,
+                           int page, int size) {
         int p = Math.max(0, page)
-        int s = Math.min(Math.max(1, size), 100)
+        int s = Math.min(Math.max(1, size), MAX_PAGE_SIZE)
         int offset = p * s
-        long total = customerId
-                ? payments.countByTenantIdAndCustomerId(tenantId, customerId)
-                : payments.countByTenantId(tenantId)
-        List<Payment> rows = total == 0 ? [] : (customerId
-                ? payments.findPageByCustomer(tenantId, customerId, s, offset)
-                : payments.findPageByTenant(tenantId, s, offset))
+        String statusName = status?.name()
+        String channelFilter = channel?.trim() ? channel.trim().toUpperCase(java.util.Locale.ROOT) : null
+        if (channelFilter && channelFilter.length() > MAX_CHANNEL_LENGTH) {
+            throw new ApiException.BadRequest("渠道标识不能超过 ${MAX_CHANNEL_LENGTH} 个字符", 'CHANNEL_QUERY_TOO_LONG')
+        }
+        String payNoPattern = com.acme.shop.web.QueryParams.likeContains(payNo, MAX_NO_QUERY, 'PAY_NO_QUERY_TOO_LONG', '支付单号搜索条件')
+        String orderNoPattern = com.acme.shop.web.QueryParams.likeContains(orderNo, MAX_NO_QUERY, 'ORDER_NO_QUERY_TOO_LONG', '订单号搜索条件')
+        Instant fromTime = from != null ? from : MIN_TIME
+        Instant toTime = to != null ? to : MAX_TIME
+        long total = payments.countSearch(tenantId, customerId, statusName, channelFilter, fromTime, toTime,
+                payNoPattern, orderNoPattern)
+        List<Payment> rows = total == 0 ? [] : payments.searchPage(tenantId, customerId, statusName,
+                channelFilter, fromTime, toTime, payNoPattern, orderNoPattern, s, offset)
         Page.of(rows.collect { PaymentView.of(it) }, p, s, total)
     }
 

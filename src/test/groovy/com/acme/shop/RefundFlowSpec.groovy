@@ -194,6 +194,7 @@ class RefundFlowSpec extends Specification {
         def detail = getMap("/api/orders/${order.orderNo}", ua.token)
         def payment = getMap("/api/payments/${order.payNo}", ua.token)
         def list = getList("/api/orders/${order.orderNo}/refunds", ua.token)
+        def auditLogs = getMap("/admin/audit-logs?action=refund_created&resourceId=${refund.refundNo}", admin.token)
         def ledger = ledgerOf(order.payNo)
         relay.drain(50)
         int afterRefund = available()
@@ -220,6 +221,13 @@ class RefundFlowSpec extends Specification {
         and: '退款记录可查'
         list.size() == 1
         list[0].refundNo == refund.refundNo
+
+        and: '退款发起写入审计日志'
+        auditLogs.total == 1
+        auditLogs.items[0].action == 'REFUND_CREATED'
+        auditLogs.items[0].actorRole == 'CUSTOMER'
+        auditLogs.items[0].actorUserId == ua.user.userId
+        auditLogs.items[0].detail.contains("status=SUCCEEDED")
 
         and: '台账含 REFUND_REQUESTED 与 REFUNDED'
         ledger.count { it.action == PaymentLedger.Action.REFUND_REQUESTED } == 1
@@ -432,6 +440,148 @@ class RefundFlowSpec extends Specification {
         refundedLedger != null
         refundedLedger.rawPayload.length() == 2000
         refundedLedger.rawPayload.endsWith('...[truncated]')
+    }
+
+    def '支付单列表支持状态、渠道、单号与时间筛选，普通用户仅看自己'() {
+        given:
+        def ua = newCustomer('pq-a')
+        def ub = newCustomer('pq-b')
+        def aPaid = createOrder(ua.user.userId, ua.token, "pq-${runId}-a1", 1)
+        payOrder(aPaid)
+        def aPending = createOrder(ua.user.userId, ua.token, "pq-${runId}-a2", 1)
+        def bPaid = createOrder(ub.user.userId, ub.token, "pq-${runId}-b1", 1)
+        payOrder(bPaid)
+        long future = Instant.now().plusSeconds(3600).toEpochMilli()
+
+        when:
+        def paid = getMap('/api/payments?status=paid', ua.token)
+        def pending = getMap('/api/payments?status=PENDING', ua.token)
+        def byChannel = getMap('/api/payments?channel=mock&size=50', ua.token)
+        def byPayNo = getMap("/api/payments?payNo=${aPaid.payNo.toLowerCase()}", ua.token)
+        def byOrderNo = getMap("/api/payments?orderNo=${aPaid.orderNo}", ua.token)
+        def inWindow = getMap("/api/payments?from=0&to=${future}&size=50", ua.token)
+        def afterWindow = getMap("/api/payments?from=${future}", ua.token)
+        def wildcard = getMap('/api/payments?payNo=%25', ua.token)
+        def adminFiltered = getMap("/api/payments?customerId=${ub.user.userId}", admin.token)
+        int cross = status(HttpRequest.GET("/api/payments?customerId=${ub.user.userId}")
+                .header('Authorization', "Bearer ${ua.token}"))
+
+        then:
+        paid.total == 1
+        paid.items[0].payNo == aPaid.payNo
+        paid.items[0].status == 'PAID'
+        pending.total == 1
+        pending.items[0].payNo == aPending.payNo
+        byChannel.total == 2
+        byPayNo.total == 1
+        byPayNo.items[0].payNo == aPaid.payNo
+        byOrderNo.total == 1
+        byOrderNo.items[0].orderNo == aPaid.orderNo
+        inWindow.total == 2
+        afterWindow.total == 0
+        wildcard.total == 0
+        adminFiltered.total == 1
+        adminFiltered.items[0].payNo == bPaid.payNo
+        cross == 403
+
+        when: '非法筛选参数返回 400'
+        int badStatus = status(HttpRequest.GET('/api/payments?status=NOPE')
+                .header('Authorization', "Bearer ${ua.token}"))
+        int badTime = status(HttpRequest.GET('/api/payments?from=not-a-time')
+                .header('Authorization', "Bearer ${ua.token}"))
+        int badRange = status(HttpRequest.GET("/api/payments?from=${future}&to=0")
+                .header('Authorization', "Bearer ${ua.token}"))
+        int longPayNo = status(HttpRequest.GET("/api/payments?payNo=${'x' * 65}")
+                .header('Authorization', "Bearer ${ua.token}"))
+        int longChannel = status(HttpRequest.GET("/api/payments?channel=${'c' * 25}")
+                .header('Authorization', "Bearer ${ua.token}"))
+
+        then:
+        badStatus == 400
+        badTime == 400
+        badRange == 400
+        longPayNo == 400
+        longChannel == 400
+    }
+
+    def '退款单列表与详情支持筛选、归属校验与参数校验'() {
+        given:
+        def ua = newCustomer('rq-a')
+        def ub = newCustomer('rq-b')
+        def aOk = createOrder(ua.user.userId, ua.token, "rq-${runId}-a1", 1)
+        payOrder(aOk)
+        def aRefund = postMap("/api/orders/${aOk.orderNo}/refund?reason=ok-a", ua.token)
+        def aFailOrder = createOrder(ua.user.userId, ua.token, "rq-${runId}-a2", 1)
+        payOrder(aFailOrder)
+        def aFailed = postMap("/api/orders/${aFailOrder.orderNo}/refund?reason=channel-FAIL", ua.token)
+        def bOk = createOrder(ub.user.userId, ub.token, "rq-${runId}-b1", 1)
+        payOrder(bOk)
+        def bRefund = postMap("/api/orders/${bOk.orderNo}/refund?reason=ok-b", ub.token)
+        long future = Instant.now().plusSeconds(3600).toEpochMilli()
+
+        when:
+        def mine = getMap('/api/refunds?size=50', ua.token)
+        def succeeded = getMap('/api/refunds?status=succeeded&size=50', ua.token)
+        def failed = getMap('/api/refunds?status=FAILED&size=50', ua.token)
+        def byOrder = getMap("/api/refunds?orderNo=${aOk.orderNo}", ua.token)
+        def byPay = getMap("/api/refunds?payNo=${aOk.payNo.toLowerCase()}", ua.token)
+        def inWindow = getMap("/api/refunds?from=0&to=${future}&size=50", ua.token)
+        def afterWindow = getMap("/api/refunds?from=${future}", ua.token)
+        def wildcard = getMap('/api/refunds?orderNo=%25', ua.token)
+        def adminFiltered = getMap("/api/refunds?customerId=${ub.user.userId}&status=SUCCEEDED", admin.token)
+        int cross = status(HttpRequest.GET("/api/refunds?customerId=${ub.user.userId}")
+                .header('Authorization', "Bearer ${ua.token}"))
+        def detail = getMap("/api/refunds/${aRefund.refundNo}", ua.token)
+        def adminDetail = getMap("/api/refunds/${bRefund.refundNo}", admin.token)
+        int otherDetail = status(HttpRequest.GET("/api/refunds/${bRefund.refundNo}")
+                .header('Authorization', "Bearer ${ua.token}"))
+        int missingDetail = status(HttpRequest.GET('/api/refunds/RF-NOPE')
+                .header('Authorization', "Bearer ${ua.token}"))
+
+        then:
+        aRefund.status == 'SUCCEEDED'
+        aFailed.status == 'FAILED'
+        bRefund.status == 'SUCCEEDED'
+        mine.total == 2
+        (mine.items*.refundNo as List).containsAll([aRefund.refundNo, aFailed.refundNo])
+        succeeded.total == 1
+        succeeded.items[0].refundNo == aRefund.refundNo
+        failed.total == 1
+        failed.items[0].refundNo == aFailed.refundNo
+        byOrder.total == 1
+        byOrder.items[0].refundNo == aRefund.refundNo
+        byPay.total == 1
+        byPay.items[0].refundNo == aRefund.refundNo
+        inWindow.total == 2
+        afterWindow.total == 0
+        wildcard.total == 0
+        adminFiltered.total == 1
+        adminFiltered.items[0].refundNo == bRefund.refundNo
+        cross == 403
+        detail.refundNo == aRefund.refundNo
+        detail.status == 'SUCCEEDED'
+        adminDetail.refundNo == bRefund.refundNo
+        otherDetail == 403
+        missingDetail == 404
+
+        when: '非法筛选参数返回 400'
+        int badStatus = status(HttpRequest.GET('/api/refunds?status=NOPE')
+                .header('Authorization', "Bearer ${ua.token}"))
+        int badTime = status(HttpRequest.GET('/api/refunds?from=not-a-time')
+                .header('Authorization', "Bearer ${ua.token}"))
+        int badRange = status(HttpRequest.GET("/api/refunds?from=${future}&to=0")
+                .header('Authorization', "Bearer ${ua.token}"))
+        int longOrderNo = status(HttpRequest.GET("/api/refunds?orderNo=${'x' * 65}")
+                .header('Authorization', "Bearer ${ua.token}"))
+        int longPayNo = status(HttpRequest.GET("/api/refunds?payNo=${'x' * 65}")
+                .header('Authorization', "Bearer ${ua.token}"))
+
+        then:
+        badStatus == 400
+        badTime == 400
+        badRange == 400
+        longOrderNo == 400
+        longPayNo == 400
     }
 
     def '并发退款：同一订单只产生一条成功退款与一次库存回补'() {
