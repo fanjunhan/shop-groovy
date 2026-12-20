@@ -5,6 +5,7 @@ import com.acme.shop.domain.StockReservation
 import com.acme.shop.dto.CreateOrderResponse
 import com.acme.shop.error.ApiException
 import com.acme.shop.event.OrderCancelled
+import com.acme.shop.event.OrderFulfilled
 import com.acme.shop.observability.ObservabilitySupport
 import com.acme.shop.repo.CartRepository
 import com.acme.shop.repo.OrderItemRepository
@@ -249,6 +250,37 @@ class OrderService {
         outbox.append('ORDER', order.id, new OrderCancelled(tenantId, order.orderNo, order.customerId, why))
         log.warn('order cancelled tenant={} orderNo={} reason={}', tenantId, orderNo, reason)
         new CreateOrderResponse(orderNo: order.orderNo, status: Order.Status.CANCELLED.name(),
+                totalCents: order.totalCents, currency: order.currency, idempotentReplay: false)
+    }
+
+    // ==================== 履约发货 ====================
+
+    /**
+     * 发货（v4.3）：仅 PAID → FULFILLED，条件迁移保证并发只成功一次；
+     * 同事务写入 order.fulfilled outbox 事件。FULFILLED 为履约终态：不可取消、暂不支持退款。
+     */
+    @Transactional(rollbackOn = Throwable)
+    CreateOrderResponse fulfill(String tenantId, String orderNo, String trackingNo) {
+        def order = orders.findByTenantIdAndOrderNo(tenantId, orderNo).orElseThrow {
+            new ApiException.NotFound("订单 $orderNo 不存在", 'ORDER_NOT_FOUND')
+        }
+        String tno = trackingNo?.trim() ? trackingNo.trim() : null
+        if (tno != null && tno.length() > 64) {
+            throw new ApiException.BadRequest('trackingNo 不能超过 64 个字符', 'TRACKING_NO_TOO_LONG')
+        }
+        int moved = orders.transitionFulfilled(tenantId, order.id, Order.Status.PAID,
+                Order.Status.FULFILLED, tno, Instant.now())
+        if (moved != 1) {
+            def current = orders.findByTenantIdAndId(tenantId, order.id).orElse(order)
+            if (current.status == Order.Status.FULFILLED) {
+                throw new ApiException.Conflict("订单 $orderNo 已发货，不能重复发货", 'ORDER_ALREADY_FULFILLED')
+            }
+            throw new ApiException.Conflict("订单 $orderNo 当前状态 ${current.status}，仅 PAID 可发货",
+                    'ORDER_NOT_FULFILLABLE')
+        }
+        outbox.append('ORDER', order.id, new OrderFulfilled(tenantId, order.orderNo, order.customerId, tno))
+        log.info('order fulfilled tenant={} orderNo={} trackingNo={}', tenantId, orderNo, tno)
+        new CreateOrderResponse(orderNo: order.orderNo, status: Order.Status.FULFILLED.name(),
                 totalCents: order.totalCents, currency: order.currency, idempotentReplay: false)
     }
 

@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS shop_order (
   total_cents BIGINT NOT NULL,
   currency VARCHAR(8) DEFAULT 'CNY',
   expires_at TIMESTAMP NULL,
+  tracking_no VARCHAR(64) NULL,
+  fulfilled_at TIMESTAMP NULL,
   version INT DEFAULT 0,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT uk_order_tenant_idem UNIQUE (tenant_id, idempotency_key),

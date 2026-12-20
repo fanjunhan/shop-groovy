@@ -16,6 +16,8 @@ class OrderSummary {
     long totalCents
     String currency
     @Nullable String cancelReason
+    @Nullable String trackingNo
+    @Nullable Long fulfilledAtEpochMilli
     Long createdAtEpochMilli
     @Nullable Long expiresAtEpochMilli
 
@@ -27,6 +29,8 @@ class OrderSummary {
                 totalCents: o.totalCents,
                 currency: o.currency,
                 cancelReason: o.cancelReason,
+                trackingNo: o.trackingNo,
+                fulfilledAtEpochMilli: o.fulfilledAt?.toEpochMilli(),
                 createdAtEpochMilli: o.createdAt?.toEpochMilli(),
                 expiresAtEpochMilli: o.expiresAt?.toEpochMilli())
     }
@@ -63,6 +67,8 @@ class OrderDetail {
     long totalCents
     String currency
     @Nullable String cancelReason
+    @Nullable String trackingNo
+    @Nullable Long fulfilledAtEpochMilli
     Long createdAtEpochMilli
     @Nullable Long expiresAtEpochMilli
     List<OrderItemView> items = []
@@ -75,6 +81,8 @@ class OrderDetail {
                 totalCents: o.totalCents,
                 currency: o.currency,
                 cancelReason: o.cancelReason,
+                trackingNo: o.trackingNo,
+                fulfilledAtEpochMilli: o.fulfilledAt?.toEpochMilli(),
                 createdAtEpochMilli: o.createdAt?.toEpochMilli(),
                 expiresAtEpochMilli: o.expiresAt?.toEpochMilli(),
                 items: rows.collect { OrderItemView.of(it) })

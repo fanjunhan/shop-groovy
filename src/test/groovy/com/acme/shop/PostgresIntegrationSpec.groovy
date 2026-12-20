@@ -9,6 +9,7 @@ import com.acme.shop.error.ApiException
 import com.acme.shop.event.DefaultDomainEventBus
 import com.acme.shop.event.DomainEventBus
 import com.acme.shop.event.EventTypeRegistry
+import com.acme.shop.event.OrderFulfilled
 import com.acme.shop.event.OrderPlaced
 import com.acme.shop.repo.OrderRepository
 import com.acme.shop.repo.OutboxRepository
@@ -135,10 +136,13 @@ class PostgresIntegrationSpec extends Specification {
         given:
         ConnectionOperations connOps = ctx.getBean(ConnectionOperations)
         List<String> tables = []
+        List<String> orderCols = []
         List<Map> history = []
         connOps.executeRead { status ->
             def c = status.connection
             c.createStatement().withCloseable { st ->
+                st.executeQuery("SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'shop_order'")
+                        .withCloseable { rs -> while (rs.next()) orderCols << rs.getString(1) }
                 st.executeQuery("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")
                         .withCloseable { rs -> while (rs.next()) tables << rs.getString(1) }
                 st.executeQuery('SELECT version, success FROM flyway_schema_history ORDER BY installed_rank')
@@ -155,6 +159,8 @@ class PostgresIntegrationSpec extends Specification {
         history.any { it.version == '4' && it.success == true }
         history.any { it.version == '5' && it.success == true }
         history.any { it.version == '6' && it.success == true }
+        history.any { it.version == '7' && it.success == true }
+        orderCols.containsAll(['tracking_no', 'fulfilled_at'])
         tables.containsAll([
                 'product', 'inventory_item', 'shop_order', 'order_item', 'cart_item',
                 'stock_reservation', 'idempotency_record', 'outbox_event',
@@ -347,6 +353,78 @@ class PostgresIntegrationSpec extends Specification {
         byOrderNo.items[0].orderNo == o2.orderNo
 
         cleanup: '取消订单会写 outbox 事件，清掉避免污染外部持久化 PostgreSQL 的后续运行'
+        ctx.getBean(OutboxRepository).deleteAll()
+    }
+
+    def 'PostgreSQL 上订单发货：状态、物流字段与 order.fulfilled outbox 事件持久化'() {
+        given:
+        String tenant = "pg-fulfill-${RUN_ID}"
+        def p = setupTenant(tenant, 100).product
+        CartService cart = ctx.getBean(CartService)
+        OrderService orders = ctx.getBean(OrderService)
+        OrderRepository orderRepo = ctx.getBean(OrderRepository)
+        OutboxRepository outbox = ctx.getBean(OutboxRepository)
+        EventTypeRegistry registry = ctx.getBean(EventTypeRegistry)
+        com.acme.shop.payment.PaymentService payments = ctx.getBean(com.acme.shop.payment.PaymentService)
+
+        def createPaidOrder = { String customerId, String key ->
+            def created = tenantContext().runAs(tenant) {
+                cart.addItem(tenant, customerId, p.sku, 1)
+                orders.create(tenant, customerId, key)
+            }
+            tenantContext().runAs(tenant) {
+                def cr = payments.charge(tenant, created.payNo)
+                payments.onCallback(tenant, new com.acme.shop.payment.channel.CallbackResult(
+                        eventId: "EVT-${created.payNo}-SUCCESS", outTradeNo: created.payNo,
+                        channelTradeNo: cr.channelTradeNo, status: 'SUCCESS',
+                        amountCents: created.totalCents, paidAtEpochMilli: System.currentTimeMillis(),
+                        rawBody: '{}', source: 'CALLBACK'))
+            }
+            created
+        }
+
+        def o1 = createPaidOrder('c1', 'pg-fulfill-1')
+        def o2 = createPaidOrder('c2', 'pg-fulfill-2')
+
+        when:
+        def f1 = tenantContext().runAs(tenant) { orders.fulfill(tenant, o1.orderNo, 'SF-PG-001') }
+        def f2 = tenantContext().runAs(tenant) { orders.fulfill(tenant, o2.orderNo, null) }
+        Order row1 = orderRepo.findByTenantIdAndOrderNo(tenant, o1.orderNo).get()
+        Order row2 = orderRepo.findByTenantIdAndOrderNo(tenant, o2.orderNo).get()
+        def events1 = outbox.findByAggregateTypeAndAggregateIdOrderByIdAsc('ORDER', String.valueOf(row1.id), tenant)
+                .findAll { it.eventType == 'order.fulfilled' }
+        def events2 = outbox.findByAggregateTypeAndAggregateIdOrderByIdAsc('ORDER', String.valueOf(row2.id), tenant)
+                .findAll { it.eventType == 'order.fulfilled' }
+        def ev1 = events1.size() == 1 ? registry.fromJson('order.fulfilled', events1[0].payload) : null
+        def ev2 = events2.size() == 1 ? registry.fromJson('order.fulfilled', events2[0].payload) : null
+
+        then:
+        f1.status == 'FULFILLED'
+        f2.status == 'FULFILLED'
+        row1.status == Order.Status.FULFILLED
+        row1.trackingNo == 'SF-PG-001'
+        row1.fulfilledAt != null
+        row2.status == Order.Status.FULFILLED
+        row2.trackingNo == null
+        row2.fulfilledAt != null
+        events1.size() == 1
+        events1[0].aggregateType == 'ORDER'
+        events1[0].aggregateId == String.valueOf(row1.id)
+        events1[0].status == OutboxEvent.Status.PENDING
+        events2.size() == 1
+        events2[0].aggregateId == String.valueOf(row2.id)
+        ev1 instanceof OrderFulfilled
+        ev1.tenantId() == tenant
+        ev1.orderNo == o1.orderNo
+        ev1.customerId == 'c1'
+        ev1.trackingNo == 'SF-PG-001'
+        ev2 instanceof OrderFulfilled
+        ev2.tenantId() == tenant
+        ev2.orderNo == o2.orderNo
+        ev2.customerId == 'c2'
+        ev2.trackingNo == null
+
+        cleanup: '发货会写 order.fulfilled 等 outbox 事件，清掉避免污染外部持久化 PostgreSQL 的后续运行'
         ctx.getBean(OutboxRepository).deleteAll()
     }
 

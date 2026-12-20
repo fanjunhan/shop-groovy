@@ -78,6 +78,16 @@ interface OrderRepository extends CrudRepository<Order, Long> {
     int transition(String tenantId, Long id, Order.Status from, Order.Status to, @Nullable String cancelReason)
 
     /**
+     * 发货迁移（v4.3）：仅当当前状态等于 from 时更新为 to，并写入物流单号与发货时间。
+     * 并发重复发货只有一个能成功（返回 1），其余返回 0。
+     */
+    @Query('''UPDATE shop_order
+              SET status = :to, version = version + 1, tracking_no = :trackingNo, fulfilled_at = :fulfilledAt
+              WHERE id = :id AND tenant_id = :tenantId AND status = :from''')
+    int transitionFulfilled(String tenantId, Long id, Order.Status from, Order.Status to,
+                            @Nullable String trackingNo, Instant fulfilledAt)
+
+    /**
      * 多源状态迁移：仅当当前状态在 froms 中才迁移（一次 SQL、原子判断）。
      * 用 IN 而不是两条独立 UPDATE，避免第一个 UPDATE 成功第二个失败时状态不确定。
      */

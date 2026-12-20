@@ -80,6 +80,16 @@ class Order {
     @Nullable
     String cancelReason
 
+    /** 发货物流单号（v4.3，仅 FULFILLED 订单有值） */
+    @MappedProperty('tracking_no')
+    @Nullable
+    String trackingNo
+
+    /** 发货时间（v4.3） */
+    @MappedProperty('fulfilled_at')
+    @Nullable
+    Instant fulfilledAt
+
     @MappedProperty('created_at')
     Instant createdAt = Instant.now()
 

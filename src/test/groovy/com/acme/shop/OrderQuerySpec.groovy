@@ -10,6 +10,8 @@ import com.acme.shop.dto.ProductView
 import com.acme.shop.repo.OrderRepository
 import com.acme.shop.repo.TenantUserRepository
 import com.acme.shop.service.AuthService
+import com.acme.shop.service.CartService
+import com.acme.shop.tenancy.TenantContext
 import io.micronaut.core.type.Argument
 import io.micronaut.http.HttpRequest
 import io.micronaut.http.HttpResponse
@@ -37,6 +39,8 @@ class OrderQuerySpec extends Specification {
     @Inject @Client('/') HttpClient httpClient
     @Inject TenantUserRepository users
     @Inject OrderRepository orders
+    @Inject CartService cartService
+    @Inject TenantContext tenantContext
 
     LoginResponse admin
     ProductView product
@@ -100,6 +104,8 @@ class OrderQuerySpec extends Specification {
     }
 
     private CreateOrderResponse createOrder(String customerId, String token, String key, int qty = 1) {
+        // H2 原生 cart_item 表不随实体 schema 重建，跨 Spec 可能残留同 customerId 的旧购物车行
+        tenantContext.runAs('acme-corp') { cartService.clear('acme-corp', customerId) }
         addItem(customerId, token, product.sku, qty)
         def req = HttpRequest.POST("/api/cart/${customerId}/orders",
                 new CreateOrderRequest(customerId: customerId, idempotencyKey: key))
