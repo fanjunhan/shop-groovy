@@ -11,6 +11,7 @@ import io.micronaut.scheduling.annotation.Scheduled
 import jakarta.inject.Singleton
 import org.slf4j.LoggerFactory
 
+import java.time.DateTimeException
 import java.time.Instant
 
 /**
@@ -97,18 +98,30 @@ class OrderAutoCompleteJob {
     long afterSeconds() { afterSeconds }
     boolean isDryRun() { dryRun }
 
-    /** 解析 s/sec/m/min/h/d/day/days 时长；缺失或非法时返回 fallback（秒）。 */
+    /** 解析 s/sec/m/min/h/d/day/days 时长；缺失、非法、数值溢出或超出 Instant 范围时返回 fallback（秒）。 */
     static long parseSeconds(@Nullable String raw, long fallback) {
         if (!raw) return fallback
         def m = raw =~ /^\s*(\d+)\s*(s|sec|m|min|h|d|day|days)?\s*$/
         if (!m.matches()) return fallback
-        long n = m.group(1).toLong()
+        long multiplier
         switch (m.group(2)) {
-            case 's': case 'sec': return n
-            case 'm': case 'min': return n * 60L
-            case 'h': return n * 3600L
-            case 'd': case 'day': case 'days': return n * 86400L
-            default: return n * 60L
+            case 's': case 'sec': multiplier = 1L; break
+            case 'm': case 'min': multiplier = 60L; break
+            case 'h': multiplier = 3600L; break
+            case 'd': case 'day': case 'days': multiplier = 86400L; break
+            default: multiplier = 60L
+        }
+        try {
+            long n = m.group(1).toLong()
+            long seconds = Math.multiplyExact(n, multiplier)
+            Instant.now().minusSeconds(seconds)
+            return seconds
+        } catch (NumberFormatException ignored) {
+            return fallback
+        } catch (ArithmeticException ignored) {
+            return fallback
+        } catch (DateTimeException ignored) {
+            return fallback
         }
     }
 }

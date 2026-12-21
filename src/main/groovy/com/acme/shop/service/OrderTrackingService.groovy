@@ -22,6 +22,9 @@ import java.time.Instant
 @Singleton
 class OrderTrackingService {
 
+    private static final Instant MIN_TRACKING_TIME = Instant.EPOCH
+    private static final Instant MAX_TRACKING_TIME = Instant.parse('9999-12-31T23:59:59Z')
+
     private final OrderRepository orders
     private final OrderTrackingEventRepository events
 
@@ -64,6 +67,9 @@ class OrderTrackingService {
             throw new ApiException.BadRequest('物流位置不能超过 64 个字符', 'TRACKING_LOCATION_TOO_LONG')
         }
         Instant occurredAt = occurredAtEpochMilli != null ? Instant.ofEpochMilli(occurredAtEpochMilli) : Instant.now()
+        if (occurredAt.isBefore(MIN_TRACKING_TIME) || occurredAt.isAfter(MAX_TRACKING_TIME)) {
+            throw new ApiException.BadRequest('物流轨迹发生时间超出允许范围', 'TRACKING_TIME_INVALID')
+        }
         def saved = events.save(new OrderTrackingEvent(
                 tenantId: tenantId,
                 orderId: order.id,

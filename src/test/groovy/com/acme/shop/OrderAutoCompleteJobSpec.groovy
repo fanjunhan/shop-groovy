@@ -153,5 +153,8 @@ class OrderAutoCompleteJobSpec extends Specification {
         OrderAutoCompleteJob.parseSeconds('7d', 0L) == 7L * 24 * 3600
         OrderAutoCompleteJob.parseSeconds('2h', 0L) == 7200L
         OrderAutoCompleteJob.parseSeconds('bad', 123L) == 123L
+        OrderAutoCompleteJob.parseSeconds('99999999999999999999s', 123L) == 123L
+        OrderAutoCompleteJob.parseSeconds('9223372036854775807d', 123L) == 123L
+        OrderAutoCompleteJob.parseSeconds('9223372036854775807s', 123L) == 123L
     }
 }

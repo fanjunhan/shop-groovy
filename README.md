@@ -441,7 +441,7 @@ refresh token 为 32 字节随机串（库内仅存 SHA-256 哈希），每次�
 | POST | `/api/orders/{orderNo}/cancel?reason=USER_CANCEL` | 取消订单（校验归属，关闭支付单、释放库存、写取消事件；重复取消 409） |
 | POST | `/admin/orders/{orderNo}/fulfill?trackingNo=` | 订单发货（仅 ADMIN；`PAID → FULFILLED`，`trackingNo` 可选且 ≤64 字符；非 PAID 409 `ORDER_NOT_FULFILLABLE`，重复发货 409 `ORDER_ALREADY_FULFILLED`） |
 | POST | `/api/orders/{orderNo}/confirm-receipt` | 用户确认收货（仅订单归属用户或 ADMIN；`FULFILLED → COMPLETED`，记录 `receivedAt` 并写 `ORDER_COMPLETED` 审计与 `order.completed` 事件；非 FULFILLED 409 `ORDER_NOT_RECEIVABLE`，重复确认 409 `ORDER_ALREADY_COMPLETED`） |
-| POST | `/admin/orders/{orderNo}/tracking-events` | 追加物流轨迹（仅 ADMIN；body：`{"description":"...","location":"...","occurredAtEpochMilli":...}`，仅 `FULFILLED`/`COMPLETED` 订单可追加，描述 ≤200、位置 ≤64；未发货 409 `ORDER_NOT_SHIPPED`，写 `ORDER_TRACKING_UPDATED` 审计） |
+| POST | `/admin/orders/{orderNo}/tracking-events` | 追加物流轨迹（仅 ADMIN；body：`{"description":"...","location":"...","occurredAtEpochMilli":...}`，仅 `FULFILLED`/`COMPLETED` 订单可追加，描述 ≤200、位置 ≤64、发生时间需在 1970-01-01 至 9999-12-31 之间，越界 400 `TRACKING_TIME_INVALID`；未发货 409 `ORDER_NOT_SHIPPED`，写 `ORDER_TRACKING_UPDATED` 审计） |
 | GET | `/api/orders/{orderNo}/tracking` | 查询订单物流轨迹（订单归属用户或 ADMIN；返回订单号、物流单号、订单状态及按发生时间升序的轨迹节点） |
 | POST | `/api/orders/{orderNo}/refund?reason=USER_REFUND` | 订单全额退款（仅 PAID 订单；幂等：已退款返回最近成功退款单，处理中 409；成功回补库存，失败回滚 PAID 可重试） |
 | GET | `/api/orders/{orderNo}/refunds` | 某订单的退款记录列表（按 id 倒序） |

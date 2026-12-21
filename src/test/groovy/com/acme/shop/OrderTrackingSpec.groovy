@@ -197,6 +197,15 @@ class OrderTrackingSpec extends Specification {
         int longLoc = status(HttpRequest.POST("/admin/orders/${shipped.orderNo}/tracking-events",
                 [description: 'ok', location: 'L' * 65])
                 .contentType(MediaType.APPLICATION_JSON_TYPE).header('Authorization', "Bearer ${admin.token}"))
+        int maxTime = status(HttpRequest.POST("/admin/orders/${shipped.orderNo}/tracking-events",
+                [description: 'ok', occurredAtEpochMilli: Long.MAX_VALUE])
+                .contentType(MediaType.APPLICATION_JSON_TYPE).header('Authorization', "Bearer ${admin.token}"))
+        int minTime = status(HttpRequest.POST("/admin/orders/${shipped.orderNo}/tracking-events",
+                [description: 'ok', occurredAtEpochMilli: Long.MIN_VALUE])
+                .contentType(MediaType.APPLICATION_JSON_TYPE).header('Authorization', "Bearer ${admin.token}"))
+        int beyondYear9999 = status(HttpRequest.POST("/admin/orders/${shipped.orderNo}/tracking-events",
+                [description: 'ok', occurredAtEpochMilli: 253402300800000L])
+                .contentType(MediaType.APPLICATION_JSON_TYPE).header('Authorization', "Bearer ${admin.token}"))
         int customerAppend = status(HttpRequest.POST("/admin/orders/${shipped.orderNo}/tracking-events", [description: 'x'])
                 .contentType(MediaType.APPLICATION_JSON_TYPE).header('Authorization', "Bearer ${ua.token}"))
         int operatorAppend = status(HttpRequest.POST("/admin/orders/${shipped.orderNo}/tracking-events", [description: 'x'])
@@ -216,6 +225,9 @@ class OrderTrackingSpec extends Specification {
         blankDesc == 400
         longDesc == 400
         longLoc == 400
+        maxTime == 400
+        minTime == 400
+        beyondYear9999 == 400
         customerAppend == 403
         operatorAppend == 403
         auditorAppend == 403
