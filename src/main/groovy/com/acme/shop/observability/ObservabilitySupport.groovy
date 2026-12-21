@@ -71,6 +71,11 @@ class ObservabilitySupport {
         counter('shop.reconciliation.release', 'outcome', outcome)
     }
 
+    /** 自动确认收货结果。outcome ∈ {COMPLETED, SKIPPED, DRY_RUN, FAILED} */
+    void orderAutoCompleted(String outcome) {
+        counter('shop.order.auto_complete', 'outcome', outcome)
+    }
+
     /** 库存不足等业务冲突，带 reason 便于看板区分。 */
     void inventoryShortage(String reason) {
         counter('shop.inventory.shortage', 'reason', reason)

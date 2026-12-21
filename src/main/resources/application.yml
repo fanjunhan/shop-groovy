@@ -94,6 +94,13 @@ shop:
     pay-ttl: ${ORDER_PAY_TTL:15m}
     # 预留租约在支付期限之上的额外缓冲，确保对账先看到订单超时再回收预留
     reservation-ttl: ${ORDER_RESERVATION_TTL:30m}
+    # v4.5：发货超过该时长仍未手动确认收货 → 自动确认并完成订单
+    auto-complete:
+      enabled: ${ORDER_AUTO_COMPLETE_ENABLED:true}
+      interval: ${ORDER_AUTO_COMPLETE_INTERVAL:5m}
+      after: ${ORDER_AUTO_COMPLETE_AFTER:7d}
+      batch-size: ${ORDER_AUTO_COMPLETE_BATCH:100}
+      dry-run: ${ORDER_AUTO_COMPLETE_DRY_RUN:false}
 
   # ---------- 修复项 1：幂等 ----------
   idempotency:

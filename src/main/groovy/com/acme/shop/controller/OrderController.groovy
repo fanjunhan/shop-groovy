@@ -3,6 +3,7 @@ package com.acme.shop.controller
 import com.acme.shop.domain.Order
 import com.acme.shop.dto.OrderDetail
 import com.acme.shop.dto.OrderSummary
+import com.acme.shop.dto.OrderTrackingView
 import com.acme.shop.dto.Page
 import com.acme.shop.dto.RefundView
 import com.acme.shop.error.ApiException
@@ -10,6 +11,7 @@ import com.acme.shop.payment.RefundService
 import com.acme.shop.service.AuditService
 import com.acme.shop.service.OrderQueryService
 import com.acme.shop.service.OrderService
+import com.acme.shop.service.OrderTrackingService
 import com.acme.shop.tenancy.AccessControl
 import com.acme.shop.tenancy.TenantContext
 import groovy.transform.CompileStatic
@@ -39,15 +41,17 @@ class OrderController {
     private final OrderQueryService query
     private final OrderService orders
     private final RefundService refunds
+    private final OrderTrackingService tracking
     private final AuditService audit
     private final TenantContext tenantContext
     private final AccessControl access
 
-    OrderController(OrderQueryService query, OrderService orders, RefundService refunds, AuditService audit,
-                    TenantContext tenantContext, AccessControl access) {
+    OrderController(OrderQueryService query, OrderService orders, RefundService refunds, OrderTrackingService tracking,
+                    AuditService audit, TenantContext tenantContext, AccessControl access) {
         this.query = query
         this.orders = orders
         this.refunds = refunds
+        this.tracking = tracking
         this.audit = audit
         this.tenantContext = tenantContext
         this.access = access
@@ -129,6 +133,20 @@ class OrderController {
         after
     }
 
+    /** 确认收货：仅订单归属用户或 ADMIN 可操作，FULFILLED → COMPLETED，写审计与 order.completed 事件。 */
+    @Post('/{orderNo}/confirm-receipt')
+    OrderDetail confirmReceipt(@PathVariable String orderNo) {
+        String tenant = tenantContext.require()
+        def current = query.detail(tenant, orderNo)
+        access.assertOwner(current.customerId)
+        orders.confirmReceipt(tenant, orderNo)
+        def after = query.detail(tenant, orderNo)
+        def actor = access.requireUser()
+        audit.record(tenant, actor.userId, actor.username, actor.role, 'ORDER_COMPLETED', 'ORDER', orderNo,
+                "status=${after.status}; customerId=${current.customerId}; trackingNo=${after.trackingNo}")
+        after
+    }
+
     /**
      * 全额退款（仅 PAID 订单；幂等：已退款返回最近成功的退款单）。
      * 校验归属后由 RefundService 抢占订单、事务外调渠道、按结果落终态与库存回补。
@@ -144,6 +162,15 @@ class OrderController {
         audit.record(tenant, actor.userId, actor.username, actor.role, 'REFUND_CREATED', 'REFUND', result.refundNo,
                 "orderNo=${orderNo}; status=${result.status}; amountCents=${result.amountCents}; reason=${result.reason}")
         result
+    }
+
+    /** 某订单物流轨迹（校验归属，按发生时间升序返回）。 */
+    @Get('/{orderNo}/tracking')
+    OrderTrackingView tracking(@PathVariable String orderNo) {
+        String tenant = tenantContext.require()
+        def current = query.detail(tenant, orderNo)
+        access.assertOwner(current.customerId)
+        tracking.list(tenant, orderNo)
     }
 
     /** 某订单的退款记录（按 id 倒序）。 */

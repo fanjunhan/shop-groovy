@@ -72,6 +72,39 @@ class OrderFulfilled implements DomainEvent {
 }
 
 /**
+ * 订单完成事件（v4.4）。用户确认收货使订单 FULFILLED → COMPLETED 时随事务写入 outbox 并由 relay 投递。
+ */
+@CompileStatic
+@Serdeable
+class OrderCompleted implements DomainEvent {
+
+    String eventId = UUID.randomUUID().toString()
+    String tenantId
+    Instant occurredAt = Instant.now()
+    String orderNo
+    String customerId
+    Instant receivedAt
+
+    OrderCompleted() {}
+
+    OrderCompleted(String tenantId, String orderNo, String customerId, Instant receivedAt) {
+        this.tenantId = tenantId
+        this.orderNo = orderNo
+        this.customerId = customerId
+        this.receivedAt = receivedAt
+    }
+
+    @Override String type() { 'order.completed' }
+    @Override String eventId() { eventId }
+    @Override String tenantId() { tenantId }
+    @Override Instant occurredAt() { occurredAt }
+
+    String getOrderNo() { orderNo }
+    String getCustomerId() { customerId }
+    Instant getReceivedAt() { receivedAt }
+}
+
+/**
  * 订单超时事件。由对账任务判定（PENDING_STOCK 超过宽限期仍未确认），
  * 库存已按预留记录反向释放，下游需撤销预占的营销资源。
  */

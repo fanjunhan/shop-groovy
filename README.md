@@ -1,11 +1,11 @@
-# micronaut-groovy-shop v4.3
+# micronaut-groovy-shop v4.6
 
-基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、订单/支付单/退款单查询与取消、履约发货、售后退款、对账、事务性发件箱、SQS 事件消费、操作审计日志、管理端 RBAC、登录失败限流和 JWT 身份授权（refresh token 轮换 / 登出与禁用即时失效）。
+基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、订单/支付单/退款单查询与取消、履约发货、物流轨迹查询、确认收货与自动确认收货、售后退款、对账、事务性发件箱、SQS 事件消费、操作审计日志、管理端 RBAC、登录失败限流和 JWT 身份授权（refresh token 轮换 / 登出与禁用即时失效）。
 
 当前代码已在 Windows / JDK 25 下完成构建和 HTTP 链路验证：
 
 ```text
-19 个 Spock Suite，134 个测试（默认 H2 125 个通过；9 个 PostgreSQL 集成测试在 Docker/外部 PostgreSQL 可用时执行）
+21 个 Spock Suite，142 个测试（默认 H2 132 个通过；10 个 PostgreSQL 集成测试在 Docker/外部 PostgreSQL 可用时执行）
 ```
 
 ## 核心能力
@@ -16,7 +16,9 @@
 | 请求鉴权 | `TenantFilter` + `TenantContext` + `UserContext` | 注入租户/用户上下文、traceId、MDC 和租户并发限制 |
 | 管理端 RBAC | `AccessControl` + `TenantFilter` | `/admin/**` 按角色细分：`ADMIN` 全部；`OPERATOR` 发件箱读写/重放（不可看审计）；`AUDITOR` 发件箱只读 + 审计查询（不可重放）；`CUSTOMER` 403 |
 | 登录失败限流与失败审计 | `AuthRateLimiter` + `AuthService` | 按 `tenantId\|username` 滑动窗口统计失败次数（默认 5 次/60 秒），超限返回 429 `LOGIN_RATE_LIMITED`；成功登录清零计数；密码错误/用户不存在或禁用/被限流均写入审计日志 |
-| 订单履约发货 | `AdminOrderController` + `OrderService.fulfill` | 仅 ADMIN 可将 `PAID` 订单发货为 `FULFILLED`（记录 `trackingNo` / `fulfilledAt`）；条件迁移并发只成功一次，写 `ORDER_FULFILLED` 审计并发出 `order.fulfilled` outbox 事件；发货后不可退款/取消 |
+| 订单履约与确认收货 | `AdminOrderController` + `OrderService.fulfill` / `OrderService.confirmReceipt` | 仅 ADMIN 可将 `PAID` 订单发货为 `FULFILLED`（记录 `trackingNo` / `fulfilledAt`，写 `ORDER_FULFILLED` 审计并发出 `order.fulfilled`）；订单归属用户或 ADMIN 可确认收货 `FULFILLED → COMPLETED`（记录 `receivedAt`，写 `ORDER_COMPLETED` 审计并发出 `order.completed`）；条件迁移并发只成功一次，`FULFILLED`/`COMPLETED` 均不可退款或取消 |
+| 自动确认收货 | `OrderAutoCompleteJob` + `OrderRepository.findFulfilledBefore` | 定时扫描发货超过 `shop.order.auto-complete.after`（默认 7 天）的 `FULFILLED` 订单，调用确认收货条件迁移为 `COMPLETED` 并写收货字段、`order.completed` 事件与 `SYSTEM` 审计；支持批量、`dry-run` 与多实例幂等 |
+| 物流轨迹查询 | `OrderTrackingService` + `order_tracking_event` + `AdminOrderController` / `OrderController` | 仅 ADMIN 可为 `FULFILLED`/`COMPLETED` 订单追加物流节点（描述/位置/发生时间，写 `ORDER_TRACKING_UPDATED` 审计）；订单归属用户或 ADMIN 可按发生时间升序查询轨迹，强制租户隔离 |
 | 身份与资源授权 | `AccessControl` + JWT `user_id` | 普通用户只能访问自己的购物车、订单和支付单；ADMIN 可代操作；商品/库存写操作仅 ADMIN |
 | 支付回调安全 | 渠道验签 + `payNo` 租户反查 | 不信任可伪造的 `X-Tenant-Id`，回调按支付单号唯一解析租户后入账 |
 | 幂等下单 | `IdempotencyService` + JDBC / DynamoDB store | 同 key 并发提交导致重复下单、重复扣库存 |
@@ -25,7 +27,7 @@
 | 数据库迁移与方言兼容 | Flyway `V1__baseline.sql` + Repository `Dialect.ANSI` | 生产 PostgreSQL 自动迁移；H2 与 PostgreSQL 共用一套双引号 SQL |
 | 订单与对账 | `PENDING_STOCK` + `StockReservation` + `OrderReconciliationJob` | 进程崩溃后留下已扣库存的孤儿订单 |
 | 订单/支付单/退款单查询与取消 | `OrderController` + `OrderQueryService` + `PaymentController` + `RefundController` + `RefundQueryService` | 用户侧订单列表/详情/取消、支付单列表与退款单列表/详情，按 JWT 归属过滤并分页（ADMIN 可代查全部）；订单/支付单/退款单列表均支持状态、创建时间窗、单号模糊搜索组合筛选，支付单另支持渠道筛选 |
-| 操作审计日志 | `AuditService` + `AuditLogController` + `audit_log` 表 | 记录登录成功、登出、refresh token 复用检测、订单取消、退款发起、发件箱人工重放；ADMIN 可按操作人/动作/资源/时间窗查询，强制租户隔离；写入 best-effort，失败只记日志不阻断主业务 |
+| 操作审计日志 | `AuditService` + `AuditLogController` + `audit_log` 表 | 记录登录成功、登出、refresh token 复用检测、订单取消/发货/确认收货、退款发起、发件箱人工重放；ADMIN 可按操作人/动作/资源/时间窗查询，强制租户隔离；写入 best-effort，失败只记日志不阻断主业务 |
 | 售后退款 | `RefundService` + `Refund` + 渠道 `refund` SPI | PAID 订单全额退款：订单 `PAID→REFUNDING→REFUNDED` 条件抢占、事务外调渠道、成功回补库存并写台账与 `refund.succeeded`/`refund.failed` 事件，失败回滚 `PAID` 可重试，重复请求幂等 |
 | 支付域 | `PaymentService` + 渠道路由 + 回调回执 + 资金台账 | 重复回调、金额不符、回调丢失、重复退款与失败重试 |
 | 指标降基数 | `ObservabilitySupport` | 避免把 tenantId 作为全局指标维度导致 CloudWatch 费用膨胀 |
@@ -43,6 +45,184 @@
 ```
 
 **下单本身不代表已支付，也不会提前发出 `order.placed`。**
+
+## 程序时序图
+
+> 以下 Mermaid 时序图按当前实现绘制，覆盖认证鉴权、下单支付履约、退款补偿三条核心链路；支持 Mermaid 的 Markdown 渲染器可直接展示。
+
+### 认证、鉴权与 refresh token 轮换
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 客户端
+    participant AC as AuthController
+    participant AS as AuthService
+    participant RL as AuthRateLimiter
+    participant DB as 数据库
+    participant A as AuditService
+    participant TF as TenantFilter
+
+    C->>AC: POST /api/auth/login
+    AC->>AS: login(tenantId, username, password)
+    AS->>RL: retryAfterSeconds(tenantId|username)
+    alt 超过登录失败限流阈值
+        AS->>A: AUTH_LOGIN_RATE_LIMITED
+        AS-->>C: 429 LOGIN_RATE_LIMITED
+    else 未超限
+        AS->>DB: 查询用户并 BCrypt 校验密码
+        alt 用户不存在、禁用或密码错误
+            AS->>RL: recordFailure
+            AS->>A: AUTH_LOGIN_FAILED
+            AS-->>C: 401 LOGIN_FAILED
+        else 校验成功
+            AS->>RL: reset 失败计数
+            AS->>DB: 保存 refresh token 哈希 + 更新登录时间
+            AS->>A: AUTH_LOGIN_SUCCESS
+            AS-->>C: 签发 HS256 access token(含 tv) + refresh token
+        end
+    end
+
+    C->>TF: 携带 Bearer access token 访问业务接口
+    TF->>DB: 校验 JWT 签名/过期/签发者 + 查询用户启用状态与 token_version
+    alt 凭证无效、用户禁用或 token_version 不一致
+        TF-->>C: 401
+    else 校验通过
+        TF->>TF: 注入 TenantContext / UserContext / traceId
+        TF-->>C: 放行到 Controller
+    end
+
+    C->>AC: POST /api/auth/refresh
+    AC->>AS: refresh(refreshToken)
+    AS->>DB: 按 SHA-256 哈希查询 refresh token
+    alt token 已吊销或已被轮换后复用
+        AS->>DB: 吊销整个 token family
+        AS->>A: AUTH_REFRESH_REUSE_DETECTED
+        AS-->>C: 401 REFRESH_TOKEN_REUSED
+    else token 有效
+        AS->>DB: 事务内 revokeIfActive(旧 token) + 写入新 refresh token
+        AS-->>C: 新 access token + 新 refresh token
+    end
+```
+
+### 下单、支付、履约与确认收货
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 客户端
+    participant OC as OrderController / PaymentController
+    participant OS as OrderService
+    participant PS as PaymentService
+    participant TS as OrderTrackingService
+    participant A as AuditService
+    participant J as OrderAutoCompleteJob
+    participant DB as 数据库 + Outbox
+    participant R as OutboxRelay
+    participant MQ as EventBridge / SQS
+
+    C->>OC: POST /api/cart/{customerId}/orders
+    OC->>OS: create(tenantId, customerId, idempotencyKey)
+    OS->>DB: 幂等抢占 + 预留库存 + 创建 PENDING_STOCK 订单与 PENDING 支付单
+    OS-->>C: CreateOrderResponse(PENDING_STOCK, payNo)
+
+    C->>OC: POST /api/payments/{payNo}/charge
+    OC->>PS: charge(tenantId, payNo)
+    PS-->>C: 渠道预下单凭据
+
+    alt 支付回调成功或主动查单回填
+        C->>OC: POST /api/payments/notify/MOCK 或 /api/payments/{payNo}/backfill
+        OC->>PS: onCallback(...) / backfill(...)
+        PS->>DB: 验签/验金额/事件去重 + 同事务更新支付单 PAID、订单 PAID、写 order.placed outbox
+        PS-->>C: 200 入账结果
+    else 用户取消订单
+        C->>OC: POST /api/orders/{orderNo}/cancel
+        OC->>OS: cancel(tenantId, orderNo, reason)
+        OS->>DB: 关支付单 + 释放预留库存 + 订单 CANCELLED + order.cancelled outbox
+        OS-->>C: 取消结果
+    end
+
+    Note over OS,DB: 超时未支付订单由 OrderReconciliationJob 扫描，释放预留库存并置为 EXPIRED + order.expired outbox
+
+    R->>DB: claim PENDING outbox(SKIP LOCKED)
+    R->>MQ: 投递 order.placed 等事件（本地为 DomainEventBus）
+    R->>DB: 标记 SENT
+
+    C->>OC: POST /admin/orders/{orderNo}/fulfill?trackingNo=...
+    OC->>OS: fulfill(tenantId, orderNo, trackingNo)
+    OS->>DB: 条件更新 PAID → FULFILLED + trackingNo/fulfilledAt + order.fulfilled outbox
+    OC->>A: 写 ORDER_FULFILLED 审计
+    OC-->>C: OrderDetail(FULFILLED)
+
+    C->>OC: POST /admin/orders/{orderNo}/tracking-events
+    OC->>TS: addEvent(tenantId, orderNo, description, location, occurredAt)
+    TS->>DB: 写入 order_tracking_event
+    OC->>A: 写 ORDER_TRACKING_UPDATED 审计
+    OC-->>C: OrderTrackingView
+
+    alt 用户或 ADMIN 手动确认收货
+        C->>OC: POST /api/orders/{orderNo}/confirm-receipt
+        OC->>OS: confirmReceipt(tenantId, orderNo)
+        OS->>DB: 条件更新 FULFILLED → COMPLETED + receivedAt + order.completed outbox
+        OC->>A: 写 ORDER_COMPLETED 审计
+        OC-->>C: OrderDetail(COMPLETED)
+    else 发货超过自动确认时限
+        loop OrderAutoCompleteJob 定时扫描
+            J->>DB: findFulfilledBefore(cutoff, batchSize)
+            J->>OS: confirmReceipt(tenantId, orderNo)
+            OS->>DB: 条件更新 FULFILLED → COMPLETED + receivedAt + order.completed outbox
+            J->>A: 写 SYSTEM ORDER_COMPLETED 审计（source=AUTO_CONFIRM）
+        end
+    end
+```
+
+### 退款、补偿与 Outbox 投递
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 客户端
+    participant OC as OrderController
+    participant RS as RefundService
+    participant A as AuditService
+    participant DB as 数据库 + Outbox
+    participant CH as 支付渠道 SPI
+    participant JOB as RefundReconciliationJob
+    participant R as OutboxRelay
+    participant MQ as EventBridge / SQS
+
+    C->>OC: POST /api/orders/{orderNo}/refund?reason=...
+    OC->>RS: refund(tenantId, orderNo, reason)
+    RS->>DB: 事务 A：条件占用 PAID → REFUNDING + 插入 PENDING 退款单 + 台账 REFUND_REQUESTED
+    RS->>CH: 事务外调用渠道退款(refundNo, amount, currency)
+    CH-->>RS: RefundResult(SUCCEEDED / FAILED)
+
+    alt 渠道退款成功
+        RS->>DB: 事务 B：退款单 PENDING → SUCCEEDED + 订单 REFUNDED + 回补库存 + 台账 REFUNDED + refund.succeeded outbox
+        RS-->>OC: RefundView(SUCCEEDED)
+    else 渠道退款失败
+        RS->>DB: 事务 B：退款单 PENDING → FAILED + 订单回滚 PAID + 台账 REFUND_FAILED + refund.failed outbox
+        RS-->>OC: RefundView(FAILED)
+    end
+    OC->>A: 写 REFUND_CREATED 审计
+    OC-->>C: RefundView
+
+    Note over DB,RS: 若事务 A 已提交但事务 B 未完成（进程崩溃或事务 B 失败），订单停在 REFUNDING、退款单停在 PENDING
+    loop RefundReconciliationJob 扫描超时 PENDING 退款单
+        JOB->>DB: findPendingCreatedBefore(cutoff, batchSize)
+        JOB->>CH: 使用相同 refundNo 幂等重试渠道退款
+        CH-->>JOB: RefundResult(SUCCEEDED / FAILED)
+        alt 渠道成功
+            JOB->>DB: 条件收尾 SUCCEEDED + 订单 REFUNDED + 回补库存 + 台账 + refund.succeeded outbox
+        else 渠道失败
+            JOB->>DB: 条件收尾 FAILED + 订单回滚 PAID + 台账 + refund.failed outbox（允许再次发起退款）
+        end
+    end
+
+    R->>DB: claim PENDING outbox(SKIP LOCKED)
+    R->>MQ: 投递 refund.succeeded / refund.failed 等事件
+    R->>DB: 标记 SENT
+```
 
 ## 环境要求
 
@@ -260,6 +440,9 @@ refresh token 为 32 字节随机串（库内仅存 SHA-256 哈希），每次�
 | GET | `/api/orders/{orderNo}` | 订单详情（含订单项明细，校验归属） |
 | POST | `/api/orders/{orderNo}/cancel?reason=USER_CANCEL` | 取消订单（校验归属，关闭支付单、释放库存、写取消事件；重复取消 409） |
 | POST | `/admin/orders/{orderNo}/fulfill?trackingNo=` | 订单发货（仅 ADMIN；`PAID → FULFILLED`，`trackingNo` 可选且 ≤64 字符；非 PAID 409 `ORDER_NOT_FULFILLABLE`，重复发货 409 `ORDER_ALREADY_FULFILLED`） |
+| POST | `/api/orders/{orderNo}/confirm-receipt` | 用户确认收货（仅订单归属用户或 ADMIN；`FULFILLED → COMPLETED`，记录 `receivedAt` 并写 `ORDER_COMPLETED` 审计与 `order.completed` 事件；非 FULFILLED 409 `ORDER_NOT_RECEIVABLE`，重复确认 409 `ORDER_ALREADY_COMPLETED`） |
+| POST | `/admin/orders/{orderNo}/tracking-events` | 追加物流轨迹（仅 ADMIN；body：`{"description":"...","location":"...","occurredAtEpochMilli":...}`，仅 `FULFILLED`/`COMPLETED` 订单可追加，描述 ≤200、位置 ≤64；未发货 409 `ORDER_NOT_SHIPPED`，写 `ORDER_TRACKING_UPDATED` 审计） |
+| GET | `/api/orders/{orderNo}/tracking` | 查询订单物流轨迹（订单归属用户或 ADMIN；返回订单号、物流单号、订单状态及按发生时间升序的轨迹节点） |
 | POST | `/api/orders/{orderNo}/refund?reason=USER_REFUND` | 订单全额退款（仅 PAID 订单；幂等：已退款返回最近成功退款单，处理中 409；成功回补库存，失败回滚 PAID 可重试） |
 | GET | `/api/orders/{orderNo}/refunds` | 某订单的退款记录列表（按 id 倒序） |
 | GET | `/api/payments?customerId=&status=&channel=&from=&to=&payNo=&orderNo=&page=0&size=20` | 支付单列表（分页，`size` 最大 100；支持状态、渠道、创建时间窗、支付单号/订单号模糊搜索组合筛选；归属规则同订单列表） |
@@ -282,7 +465,7 @@ refresh token 为 32 字节随机串（库内仅存 SHA-256 哈希），每次�
 
 `/admin/outbox/{id}`、`/replay` 等路径需替换 `{id}` 为实际事件 ID。审计日志记录 JWT 中的用户，不信任 `X-Admin-User`。
 
-审计动作：`AUTH_LOGIN_SUCCESS`、`AUTH_LOGIN_FAILED`、`AUTH_LOGIN_RATE_LIMITED`、`AUTH_LOGOUT`、`AUTH_REFRESH_REUSE_DETECTED`、`ORDER_CANCELLED`、`ORDER_FULFILLED`、`REFUND_CREATED`、`OUTBOX_REPLAY`、`OUTBOX_REPLAY_ALL`。
+审计动作：`AUTH_LOGIN_SUCCESS`、`AUTH_LOGIN_FAILED`、`AUTH_LOGIN_RATE_LIMITED`、`AUTH_LOGOUT`、`AUTH_REFRESH_REUSE_DETECTED`、`ORDER_CANCELLED`、`ORDER_FULFILLED`、`ORDER_COMPLETED`、`ORDER_TRACKING_UPDATED`、`REFUND_CREATED`、`OUTBOX_REPLAY`、`OUTBOX_REPLAY_ALL`。
 
 ### MOCK 回调
 
@@ -324,12 +507,14 @@ X-Mock-Sign = sha256Hex(rawBody + "|mock-secret")
 | `SqsEventConsumerSpec` | 成功才 ack 删除、失败保留给重投/DLQ、长轮询异常处理、配置校验 |
 | `RefundFlowSpec` | 全额退款成功（订单 REFUNDED/台账/库存回补/`refund.succeeded`）、重复退款幂等、跨用户 403/未支付 409/原因过长 400/ADMIN 代退款、渠道失败回滚 PAID 并重试成功、并发退款只成功一次、超时 PENDING 退款经补偿任务成功/失败回滚、超长渠道报文截断到列宽内、支付单/退款单列表筛选与参数校验 |
 | `TenantFilterSpec` | 用户复核查询异常返回 503 `AUTH_BACKEND_UNAVAILABLE` 而非 401、userId 非法/用户不存在/禁用/`token_version` 不一致/缺少 tv 返回 401、校验通过放行 |
-| `PostgresIntegrationSpec` | 真实 PostgreSQL：Flyway V1~V7 迁移与历史记录、部分唯一索引、订单幂等、并发下单不超卖、多线程 outbox 认领不重复不丢失、订单/支付单/退款单分页查询与筛选、取消、全额退款回补库存与悬挂退款补偿收敛、refresh token 轮换/复用吊销/登出版本号、审计日志写入与筛选查询、`shop_order.tracking_no/fulfilled_at` 列 |
+| `PostgresIntegrationSpec` | 真实 PostgreSQL：Flyway V1~V9 迁移与历史记录、部分唯一索引、订单幂等、并发下单不超卖、多线程 outbox 认领不重复不丢失、订单/支付单/退款单分页查询与筛选、取消、订单发货与确认收货/自动确认收货及 outbox 事件持久化、物流轨迹持久化与排序、全额退款回补库存与悬挂退款补偿收敛、refresh token 轮换/复用吊销/登出版本号、审计日志写入与筛选查询、`shop_order.tracking_no/fulfilled_at/received_at` 列与 `order_tracking_event` 表 |
 | `AuditLogSpec` | 登录成功/登出/refresh token 复用写入审计日志、仅 ADMIN/AUDITOR 可查询（普通用户 403）、订单取消与发件箱重放审计、筛选/详情/400/404 |
 | `AdminRbacSpec` | `AUDITOR` 只读发件箱与审计日志但重放 403；`OPERATOR` 可重放发件箱且审计记录角色为 OPERATOR、查审计 403；`CUSTOMER` 访问管理端点全部 403 |
 | `AuthRateLimiterSpec` | 滑动窗口限流：达到上限返回等待秒数、上限前放行、窗口滑动过期恢复、reset 清零、并发记录计数不丢、非法窗口/上限直接放行 |
 | `AuthRateLimitSpec` | HTTP 端到端：连续 5 次失败后第 6 次（即使密码正确）返回 429；成功登录清零后重新累计；未知用户同样受限；`AUTH_LOGIN_FAILED`/`AUTH_LOGIN_RATE_LIMITED` 审计可查 |
-| `FulfillmentSpec` | ADMIN 发货 `PAID→FULFILLED`（物流单号/时间、用户列表与详情可见、`order.fulfilled` 事件、审计）、发货后退款/取消/重复发货 409、非 PAID/不存在/超长/非 ADMIN 校验、并发发货只成功一次且只发一次事件 |
+| `FulfillmentSpec` | ADMIN 发货 `PAID→FULFILLED`（物流单号/时间、用户列表与详情可见、`order.fulfilled` 事件、审计）、发货后退款/取消/重复发货 409、非 PAID/不存在/超长/非 ADMIN 校验、并发发货只成功一次且只发一次事件；用户/ADMIN 确认收货 `FULFILLED→COMPLETED`（收货时间、`order.completed` 事件、审计、终态限制）、非 FULFILLED/不存在/非归属/OPERATOR 校验、并发确认只成功一次且只发一次事件 |
+| `OrderAutoCompleteJobSpec` | 发货超过自动确认时限的 `FULFILLED` 自动转 `COMPLETED`（收货时间、`order.completed` 事件、`SYSTEM` 审计）、未到期/`PAID` 订单不受影响、重复执行幂等；`dry-run` 不迁移不写事件与审计、时长解析（s/m/h/d）与非法值回退 |
+| `OrderTrackingSpec` | ADMIN 追加物流轨迹（按发生时间升序而非插入顺序返回、用户/ADMIN 查询、`ORDER_TRACKING_UPDATED` 审计、`COMPLETED` 后仍可追加）、未发货 409、不存在 404、空/超长描述与超长位置 400、CUSTOMER/OPERATOR/AUDITOR 追加 403、非归属查询 403 |
 
 默认测试使用 H2 内存库（`MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE`），Repository 统一使用 `Dialect.ANSI`，生成的双引号小写标识符同时兼容 H2 与 PostgreSQL。
 
@@ -365,6 +550,11 @@ $env:TEST_PG_PASSWORD = 'your-password'
 | `shop.inventory.buckets` | `10` | 库存分桶数 |
 | `shop.order.pay-ttl` | `15m` | 订单支付期限 |
 | `shop.order.reservation-ttl` | `30m` | 库存预留租约 |
+| `shop.order.auto-complete.enabled` / `ORDER_AUTO_COMPLETE_ENABLED` | `true` | 是否启用自动确认收货任务 |
+| `shop.order.auto-complete.interval` / `ORDER_AUTO_COMPLETE_INTERVAL` | `5m` | 自动确认收货任务执行间隔 |
+| `shop.order.auto-complete.after` / `ORDER_AUTO_COMPLETE_AFTER` | `7d` | 发货后多久自动确认收货（支持 s/m/h/d） |
+| `shop.order.auto-complete.batch-size` / `ORDER_AUTO_COMPLETE_BATCH` | `100` | 每轮最多处理的订单数 |
+| `shop.order.auto-complete.dry-run` / `ORDER_AUTO_COMPLETE_DRY_RUN` | `false` | 设为 true 时只记录命中与指标，不迁移、不写事件与审计 |
 | `shop.idempotency.backend` / `IDEMPOTENCY_BACKEND` | `jdbc` | `jdbc` 或 `dynamo` |
 | `shop.idempotency.lease` | `60s` | 进行中租约，超时可被接管 |
 | `shop.idempotency.ttl` | `24h` | DynamoDB 幂等记录 TTL |
@@ -397,7 +587,7 @@ $env:TEST_PG_PASSWORD = 'your-password'
 2. 本地默认使用 H2：`schema-generate=create-drop` + `LocalSchemaInitializer` 补建原生 SQL 表并写入演示数据；`schema.sql` 仅作为本地/参考 DDL，不参与 Flyway。
 3. AWS 环境（`application-aws.yml`）已设置 `schema-generate=none`、`dialect=POSTGRES` 并开启 `flyway.enabled=true`；应用启动时在 DataSource 就绪前执行 Flyway。
 4. `V1__baseline.sql` 全部使用 `IF NOT EXISTS`，并配合 `baseline-on-migrate=true`、`baseline-version=0`：存量库首次接入 Flyway 时会以版本 0 建立基线，再幂等补齐缺失表、索引和 `shop_order.idem_owner/cancel_reason` 字段。
-5. 后续结构变更请新增 `V2__xxx.sql`，不要修改已在生产执行过的 `V1`；迁移脚本需保持幂等或在升级前评估锁表风险。当前已有 `V2__order_search_indexes.sql`（订单列表筛选索引）、`V3__refund.sql`（`shop_refund` 表与唯一索引）、`V4__auth_refresh.sql`（`tenant_user.token_version`、`refresh_token` 表与索引）、`V5__payment_refund_query_indexes.sql`（支付单/退款单列表筛选与搜索索引）、`V6__audit_log.sql`（`audit_log` 表与查询索引）与 `V7__order_fulfillment.sql`（`shop_order.tracking_no/fulfilled_at`）。
+5. 后续结构变更请新增 `V2__xxx.sql`，不要修改已在生产执行过的 `V1`；迁移脚本需保持幂等或在升级前评估锁表风险。当前已有 `V2__order_search_indexes.sql`（订单列表筛选索引）、`V3__refund.sql`（`shop_refund` 表与唯一索引）、`V4__auth_refresh.sql`（`tenant_user.token_version`、`refresh_token` 表与索引）、`V5__payment_refund_query_indexes.sql`（支付单/退款单列表筛选与搜索索引）、`V6__audit_log.sql`（`audit_log` 表与查询索引）、`V7__order_fulfillment.sql`（`shop_order.tracking_no/fulfilled_at`）、`V8__order_receipt.sql`（`shop_order.received_at`）与 `V9__order_tracking.sql`（`order_tracking_event` 表与轨迹查询索引）。
 6. 上线初期建议先将 `shop.reconciliation.dry-run` 设为 `true`，观察孤儿订单命中量后再开启实际释放。
 7. 使用 DynamoDB 幂等存储前先建表；使用 EventBridge 前确认 ECS Task Role 具备 `events:PutEvents`、`sqs:ReceiveMessage/DeleteMessage/GetQueueAttributes` 权限，并在 EventBridge 规则目标上配置 SQS 主队列与 redrive policy（`maxReceiveCount` → DLQ），同时配置数据库、密钥、CloudWatch 等最小权限。
 8. 生产必须：
@@ -418,6 +608,6 @@ $env:TEST_PG_PASSWORD = 'your-password'
 - DynamoDB 幂等存储的过期租约扫描使用全表扫描，仅适合低频场景；数据量增大后应改为 GSI 或分区扫描。
 - 管理端已按 `ADMIN` / `OPERATOR` / `AUDITOR` 做端点级 RBAC（发件箱只读、重放、审计查询分离），但尚无按资源/租户粒度的权限矩阵，商品/库存管理等写操作仍仅 `ADMIN`；审计日志写入为 best-effort（失败只记日志不阻断业务），权限拒绝、管理端只读查询等事件尚未纳入审计；`audit_log` 暂未做历史归档/清理。
 - 登录失败限流为单实例内存滑动窗口（按 `tenantId|username`，默认 5 次/60 秒），多实例部署时各实例独立计数，需配合网关或 Redis 做全局限制；refresh/其他接口尚未限流；失败达到上限会暂时锁定该用户名，属于防暴力破解与可用性的常规权衡。
-- 订单履约仅支持一次性发货 `PAID → FULFILLED`（仅 ADMIN，记录物流单号与发货时间并发出 `order.fulfilled`），未实现物流轨迹查询、分批发货与用户确认收货；`FULFILLED` 为终态，不可取消也不可退款。
+- 订单履约支持 ADMIN 一次性发货 `PAID → FULFILLED`（记录物流单号与发货时间并发出 `order.fulfilled`）、订单归属用户或 ADMIN 手动确认收货以及 `OrderAutoCompleteJob` 定时自动确认收货 `FULFILLED → COMPLETED`（记录收货时间并发出 `order.completed`）；自动确认时限/批量/开关为全局配置（`shop.order.auto-complete.*`，默认发货后 7 天），尚未支持按租户或商品配置；物流轨迹由 ADMIN 手工追加节点（`order_tracking_event`）并供用户/ADMIN 查询，尚未对接承运商自动同步或物流轨迹回调，也未实现分批发货与售后退货；`COMPLETED` 为终态，`FULFILLED` 仅允许确认收货，两者均不可取消且暂不支持退款。
 - 退款当前仅支持订单**全额退款**（不支持部分金额/部分商品退款），且只接受 `PAID` 订单；`FULFILLED` 订单退款、渠道退款异步回调对账、`ORDER_DEAD_NEEDS_REFUND` 场景自动退款尚未接入，仍需人工或后续扩展。`RefundReconciliationJob` 会定时扫描超过宽限期的 PENDING 退款单，按同一 `refundNo` 幂等重试渠道并完成订单/库存/台账/事件收尾（`shop.refund.recovery.*` 可调开关、宽限期、间隔与批量）。历史「取消 PAID 订单」接口不触发渠道退款，已支付订单退款请使用 `/api/orders/{orderNo}/refund`。
 - 退款库存回补针对 `COMMITTED` 预留执行 `COMMITTED→RELEASED` 并按桶回补；本地 H2 的 `cart_item`/`idempotency_record` 为原生 SQL 表，不随 `schema-generate=create-drop` 重建，跨 Spec 可能残留同 `customerId` 的购物车行（测试中需按客户清理）。

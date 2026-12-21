@@ -1,0 +1,1 @@
+ALTER TABLE shop_order ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ;

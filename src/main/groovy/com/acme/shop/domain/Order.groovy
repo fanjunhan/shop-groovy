@@ -12,7 +12,7 @@ import java.time.Instant
  * 订单状态机（v3.1 扩展，修复项 3）。
  *
  * <pre>
- *   PENDING_STOCK ──▶ PAID ──▶ FULFILLED
+ *   PENDING_STOCK ──▶ PAID ──▶ FULFILLED ──▶ COMPLETED（用户确认收货）
  *        │              │
  *        ├──▶ CANCELLED ◀┘        （库存不足 / 用户取消）
  *        └──▶ EXPIRED             （对账判定：超时未确认，库存已按预留释放）
@@ -37,6 +37,8 @@ class Order {
         /** 库存已确认、支付成功，可以发 order.placed */
         PAID,
         FULFILLED,
+        /** 用户确认收货，交易完成，终态（v4.4） */
+        COMPLETED,
         /** 已发起退款，等待渠道结果（占用中，禁止重复退款） */
         REFUNDING,
         /** 全额退款完成，终态 */
@@ -90,6 +92,11 @@ class Order {
     @Nullable
     Instant fulfilledAt
 
+    /** 用户确认收货时间（v4.4） */
+    @MappedProperty('received_at')
+    @Nullable
+    Instant receivedAt
+
     @MappedProperty('created_at')
     Instant createdAt = Instant.now()
 
@@ -114,6 +121,12 @@ class Order {
         status = Status.FULFILLED
     }
 
+    void markCompleted(Instant receivedAt = Instant.now()) {
+        ensure(Status.FULFILLED, Status.COMPLETED)
+        status = Status.COMPLETED
+        this.receivedAt = receivedAt
+    }
+
     void markCancelled(String reason = null) {
         if (status != Status.PENDING_STOCK && status != Status.PAID) {
             throw new ApiException.Conflict(
@@ -132,7 +145,7 @@ class Order {
 
     @Transient
     boolean isTerminal() {
-        status == Status.FULFILLED || status == Status.REFUNDED ||
+        status == Status.COMPLETED || status == Status.REFUNDED ||
                 status == Status.CANCELLED || status == Status.EXPIRED
     }
 

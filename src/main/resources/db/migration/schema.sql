@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS shop_order (
   expires_at TIMESTAMP NULL,
   tracking_no VARCHAR(64) NULL,
   fulfilled_at TIMESTAMP NULL,
+  received_at TIMESTAMP NULL,
   version INT DEFAULT 0,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT uk_order_tenant_idem UNIQUE (tenant_id, idempotency_key),
@@ -44,6 +45,19 @@ CREATE TABLE IF NOT EXISTS shop_order (
 );
 CREATE INDEX IF NOT EXISTS idx_order_tenant_customer ON shop_order(tenant_id, customer_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_order_expiry ON shop_order(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS order_tracking_event (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id VARCHAR(32) NOT NULL,
+  order_id BIGINT NOT NULL,
+  order_no VARCHAR(40) NOT NULL,
+  tracking_no VARCHAR(64) NULL,
+  description VARCHAR(200) NOT NULL,
+  location VARCHAR(64) NULL,
+  occurred_at TIMESTAMP NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_tracking_tenant_order ON order_tracking_event(tenant_id, order_no, occurred_at, id);
 
 CREATE TABLE IF NOT EXISTS order_item (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,

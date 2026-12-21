@@ -9,6 +9,7 @@ import com.acme.shop.error.ApiException
 import com.acme.shop.event.DefaultDomainEventBus
 import com.acme.shop.event.DomainEventBus
 import com.acme.shop.event.EventTypeRegistry
+import com.acme.shop.event.OrderCompleted
 import com.acme.shop.event.OrderFulfilled
 import com.acme.shop.event.OrderPlaced
 import com.acme.shop.repo.OrderRepository
@@ -160,12 +161,15 @@ class PostgresIntegrationSpec extends Specification {
         history.any { it.version == '5' && it.success == true }
         history.any { it.version == '6' && it.success == true }
         history.any { it.version == '7' && it.success == true }
-        orderCols.containsAll(['tracking_no', 'fulfilled_at'])
+        history.any { it.version == '8' && it.success == true }
+        history.any { it.version == '9' && it.success == true }
+        orderCols.containsAll(['tracking_no', 'fulfilled_at', 'received_at'])
         tables.containsAll([
                 'product', 'inventory_item', 'shop_order', 'order_item', 'cart_item',
                 'stock_reservation', 'idempotency_record', 'outbox_event',
                 'shop_payment', 'payment_callback_receipt', 'payment_ledger', 'shop_refund',
-                'tenant_user', 'refresh_token', 'event_consume_record', 'audit_log'
+                'tenant_user', 'refresh_token', 'event_consume_record', 'audit_log',
+                'order_tracking_event'
         ])
     }
 
@@ -356,7 +360,7 @@ class PostgresIntegrationSpec extends Specification {
         ctx.getBean(OutboxRepository).deleteAll()
     }
 
-    def 'PostgreSQL 上订单发货：状态、物流字段与 order.fulfilled outbox 事件持久化'() {
+    def 'PostgreSQL 上订单发货与确认收货：状态、物流/收货字段与 outbox 事件持久化'() {
         given:
         String tenant = "pg-fulfill-${RUN_ID}"
         def p = setupTenant(tenant, 100).product
@@ -389,30 +393,47 @@ class PostgresIntegrationSpec extends Specification {
         when:
         def f1 = tenantContext().runAs(tenant) { orders.fulfill(tenant, o1.orderNo, 'SF-PG-001') }
         def f2 = tenantContext().runAs(tenant) { orders.fulfill(tenant, o2.orderNo, null) }
+        Order fulfilled1 = orderRepo.findByTenantIdAndOrderNo(tenant, o1.orderNo).get()
+        Order fulfilled2 = orderRepo.findByTenantIdAndOrderNo(tenant, o2.orderNo).get()
+        def fulfillEvents1 = outbox.findByAggregateTypeAndAggregateIdOrderByIdAsc('ORDER', String.valueOf(fulfilled1.id), tenant)
+                .findAll { it.eventType == 'order.fulfilled' }
+        def fulfillEvents2 = outbox.findByAggregateTypeAndAggregateIdOrderByIdAsc('ORDER', String.valueOf(fulfilled2.id), tenant)
+                .findAll { it.eventType == 'order.fulfilled' }
+        def ev1 = fulfillEvents1.size() == 1 ? registry.fromJson('order.fulfilled', fulfillEvents1[0].payload) : null
+        def ev2 = fulfillEvents2.size() == 1 ? registry.fromJson('order.fulfilled', fulfillEvents2[0].payload) : null
+        def c1 = tenantContext().runAs(tenant) { orders.confirmReceipt(tenant, o1.orderNo) }
+        assert orderRepo.backdateFulfilled(fulfilled2.id, Instant.now().minusMillis(8L * 24 * 3600 * 1000)) == 1
+        com.acme.shop.service.OrderAutoCompleteJob autoJob = ctx.getBean(com.acme.shop.service.OrderAutoCompleteJob)
+        def autoCompleted = autoJob.autoComplete()
         Order row1 = orderRepo.findByTenantIdAndOrderNo(tenant, o1.orderNo).get()
         Order row2 = orderRepo.findByTenantIdAndOrderNo(tenant, o2.orderNo).get()
-        def events1 = outbox.findByAggregateTypeAndAggregateIdOrderByIdAsc('ORDER', String.valueOf(row1.id), tenant)
-                .findAll { it.eventType == 'order.fulfilled' }
-        def events2 = outbox.findByAggregateTypeAndAggregateIdOrderByIdAsc('ORDER', String.valueOf(row2.id), tenant)
-                .findAll { it.eventType == 'order.fulfilled' }
-        def ev1 = events1.size() == 1 ? registry.fromJson('order.fulfilled', events1[0].payload) : null
-        def ev2 = events2.size() == 1 ? registry.fromJson('order.fulfilled', events2[0].payload) : null
+        def completedEvents1 = outbox.findByAggregateTypeAndAggregateIdOrderByIdAsc('ORDER', String.valueOf(row1.id), tenant)
+                .findAll { it.eventType == 'order.completed' }
+        def completedEvents2 = outbox.findByAggregateTypeAndAggregateIdOrderByIdAsc('ORDER', String.valueOf(row2.id), tenant)
+                .findAll { it.eventType == 'order.completed' }
+        def cev1 = completedEvents1.size() == 1 ? registry.fromJson('order.completed', completedEvents1[0].payload) : null
+        def cev2 = completedEvents2.size() == 1 ? registry.fromJson('order.completed', completedEvents2[0].payload) : null
+        com.acme.shop.service.AuditService audit = ctx.getBean(com.acme.shop.service.AuditService)
+        def autoAudit = audit.list(tenant, null, 'ORDER_COMPLETED', 'ORDER', o2.orderNo, null, null, 0, 10)
+        com.acme.shop.service.OrderTrackingService trackingSvc = ctx.getBean(com.acme.shop.service.OrderTrackingService)
+        trackingSvc.addEvent(tenant, o1.orderNo, 'PG 已签收', '上海', System.currentTimeMillis())
+        def trackingView = trackingSvc.list(tenant, o1.orderNo)
 
         then:
         f1.status == 'FULFILLED'
         f2.status == 'FULFILLED'
-        row1.status == Order.Status.FULFILLED
-        row1.trackingNo == 'SF-PG-001'
-        row1.fulfilledAt != null
-        row2.status == Order.Status.FULFILLED
-        row2.trackingNo == null
-        row2.fulfilledAt != null
-        events1.size() == 1
-        events1[0].aggregateType == 'ORDER'
-        events1[0].aggregateId == String.valueOf(row1.id)
-        events1[0].status == OutboxEvent.Status.PENDING
-        events2.size() == 1
-        events2[0].aggregateId == String.valueOf(row2.id)
+        fulfilled1.status == Order.Status.FULFILLED
+        fulfilled1.trackingNo == 'SF-PG-001'
+        fulfilled1.fulfilledAt != null
+        fulfilled2.status == Order.Status.FULFILLED
+        fulfilled2.trackingNo == null
+        fulfilled2.fulfilledAt != null
+        fulfillEvents1.size() == 1
+        fulfillEvents1[0].aggregateType == 'ORDER'
+        fulfillEvents1[0].aggregateId == String.valueOf(fulfilled1.id)
+        fulfillEvents1[0].status == OutboxEvent.Status.PENDING
+        fulfillEvents2.size() == 1
+        fulfillEvents2[0].aggregateId == String.valueOf(fulfilled2.id)
         ev1 instanceof OrderFulfilled
         ev1.tenantId() == tenant
         ev1.orderNo == o1.orderNo
@@ -423,8 +444,44 @@ class PostgresIntegrationSpec extends Specification {
         ev2.orderNo == o2.orderNo
         ev2.customerId == 'c2'
         ev2.trackingNo == null
+        c1.status == 'COMPLETED'
+        autoCompleted == 1
+        row1.status == Order.Status.COMPLETED
+        row1.trackingNo == 'SF-PG-001'
+        row1.fulfilledAt != null
+        row1.receivedAt != null
+        row2.status == Order.Status.COMPLETED
+        row2.trackingNo == null
+        row2.fulfilledAt != null
+        row2.receivedAt != null
+        completedEvents1.size() == 1
+        completedEvents1[0].aggregateType == 'ORDER'
+        completedEvents1[0].aggregateId == String.valueOf(row1.id)
+        completedEvents1[0].status == OutboxEvent.Status.PENDING
+        completedEvents2.size() == 1
+        completedEvents2[0].aggregateId == String.valueOf(row2.id)
+        cev1 instanceof OrderCompleted
+        cev1.tenantId() == tenant
+        cev1.orderNo == o1.orderNo
+        cev1.customerId == 'c1'
+        cev1.receivedAt != null
+        cev2 instanceof OrderCompleted
+        cev2.tenantId() == tenant
+        cev2.orderNo == o2.orderNo
+        cev2.customerId == 'c2'
+        cev2.receivedAt != null
+        autoAudit.total == 1
+        autoAudit.items[0].actorRole == 'SYSTEM'
+        autoAudit.items[0].detail.contains('source=AUTO_CONFIRM')
+        trackingView.orderNo == o1.orderNo
+        trackingView.trackingNo == 'SF-PG-001'
+        trackingView.status == 'COMPLETED'
+        trackingView.events.size() == 1
+        trackingView.events[0].description == 'PG 已签收'
+        trackingView.events[0].location == '上海'
+        trackingView.events[0].occurredAtEpochMilli > 0
 
-        cleanup: '发货会写 order.fulfilled 等 outbox 事件，清掉避免污染外部持久化 PostgreSQL 的后续运行'
+        cleanup: '发货与确认收货会写 order.fulfilled/order.completed 等 outbox 事件，清掉避免污染外部持久化 PostgreSQL 的后续运行'
         ctx.getBean(OutboxRepository).deleteAll()
     }
 

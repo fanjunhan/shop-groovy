@@ -39,6 +39,7 @@ class EventTypeRegistry {
         register(OrderCancelled)
         register(OrderExpired)
         register(OrderFulfilled)
+        register(OrderCompleted)
         // v3.2 支付域事件：relay 序列化与消费者反序列化都依赖此处登记
         register(com.acme.shop.payment.PaymentCreated)
         register(com.acme.shop.payment.PaymentSucceeded)
