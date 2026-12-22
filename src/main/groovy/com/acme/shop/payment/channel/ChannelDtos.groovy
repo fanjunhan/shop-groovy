@@ -74,7 +74,7 @@ class RefundResult {
     boolean isSucceeded() { status == 'SUCCEEDED' }
 }
 
-/** 验签通过后的回调结构。 */
+/** 验签通过后的<b>支付</b>回调结构。 */
 @CompileStatic
 @Serdeable
 class CallbackResult {
@@ -88,4 +88,22 @@ class CallbackResult {
     String rawBody
     /** 入账来源：CALLBACK / QUERY_BACKFILL */
     String source
+}
+
+/**
+ * 验签通过后的<b>退款</b>回调结构（v4.8）。
+ * 渠道异步通知退款结果时使用；渠道不支持异步退款回调时，
+ * {@link com.acme.shop.payment.channel.PaymentChannel#verifyRefundCallback} 返回 null。
+ */
+@CompileStatic
+@Serdeable
+class RefundCallbackResult {
+    String eventId              // 渠道侧通知唯一号，用于重放幂等
+    String refundNo             // 平台侧退款单号
+    String payNo                // 原支付单号（outTradeNo）
+    String channelRefundNo      // 渠道侧退款单号
+    String status               // SUCCEEDED | FAILED
+    String message
+    Long settledAtEpochMilli    // 渠道侧退款完成时间
+    String rawBody              // 渠道原始报文
 }

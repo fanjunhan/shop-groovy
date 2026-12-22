@@ -27,9 +27,13 @@ class MockChannel implements PaymentChannel {
     private final Map<String, String> trades = new ConcurrentHashMap<>()
     /** refundNo -> 退款结果（幂等：重复请求返回同一结果） */
     private final Map<String, RefundResult> refunds = new ConcurrentHashMap<>()
+    /** refundNo -> 渠道侧退款状态（用于异步退款回调） */
+    private final Map<String, String> refundChannelStatus = new ConcurrentHashMap<>()
     /** 已被外部标记为收款成功的 outTradeNo（查单兜底用） */
     private final Set<String> paidExternally = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private final Map<String, Long> paidAmounts = new ConcurrentHashMap<>()
+    /** 测试辅助：下一次新的退款请求强制失败一次 */
+    private final java.util.concurrent.atomic.AtomicBoolean failNextRefund = new java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Override String name() { 'MOCK' }
 
@@ -84,6 +88,39 @@ class MockChannel implements PaymentChannel {
     }
 
     @Override
+    RefundCallbackResult verifyRefundCallback(String rawBody, Map<String, String> headers) {
+        // 退款回调验签：sign = sha256(body + secret)
+        def sign = headers?.get('X-Mock-Sign')
+        if (!sign) throw new ApiException.BadRequest('退款回调缺少签名头', 'CALLBACK_VERIFY_FAILED')
+        def m = new groovy.json.JsonSlurper().parseText(rawBody) as Map
+        String body = (String) m.body ?: rawBody
+        String expect = DigestUtils.sha256Hex(body + '|mock-secret')
+        if (!MessageDigest.isEqual(sign.getBytes(StandardCharsets.UTF_8), expect.getBytes(StandardCharsets.UTF_8))) {
+            throw new ApiException.BadRequest('退款回调验签失败', 'CALLBACK_VERIFY_FAILED')
+        }
+        String refundNo = (String) m.refundNo
+        String status = (String) m.status ?: 'SUCCEEDED'
+        String channelRefundNo = (String) m.channelRefundNo
+        String payNo = (String) m.payNo
+        // 退款单不存在于渠道侧 → 伪造，拒绝
+        def existing = refunds.get(refundNo)
+        if (existing == null) {
+            throw new ApiException.BadRequest('退款回调单号不存在于渠道侧', 'CALLBACK_VERIFY_FAILED')
+        }
+        // 渠道侧退款单号一致性校验
+        if (channelRefundNo && existing.channelRefundNo && channelRefundNo != existing.channelRefundNo) {
+            throw new ApiException.BadRequest('退款回调渠道单号不一致', 'CALLBACK_VERIFY_FAILED')
+        }
+        boolean dup = Boolean.TRUE.equals(m.dup)
+        String eventId = dup ? 'DUP-REFUND-EVENT' : "REVT-${refundNo}-${status}"
+        refundChannelStatus.put(refundNo, status)
+        new RefundCallbackResult(eventId: eventId, refundNo: refundNo, payNo: payNo,
+                channelRefundNo: channelRefundNo ?: existing.channelRefundNo,
+                status: status, message: (String) m.message,
+                settledAtEpochMilli: (m.settledAt as Number)?.longValue(), rawBody: body)
+    }
+
+    @Override
     boolean close(String outTradeNo) {
         trades.remove(outTradeNo) != null
     }
@@ -96,7 +133,8 @@ class MockChannel implements PaymentChannel {
         def existing = refunds.get(req.refundNo)
         if (existing != null) return existing
         RefundResult r
-        if (req.reason?.toUpperCase()?.contains('FAIL')) {
+        boolean forcedFail = failNextRefund.getAndSet(false)
+        if (forcedFail || req.reason?.toUpperCase()?.contains('FAIL')) {
             r = new RefundResult(refundNo: req.refundNo, status: 'FAILED',
                     message: 'mock refund rejected', rawResponse: '{"mock":"refund_failed"}')
         } else {
@@ -110,6 +148,34 @@ class MockChannel implements PaymentChannel {
         }
         refunds.put(req.refundNo, r)
         r
+    }
+
+    /** 测试辅助：让下一次新的退款请求返回 FAILED（验证失败后重试链路）。 */
+    void failNextRefund() {
+        failNextRefund.set(true)
+    }
+
+    /**
+     * 测试辅助：模拟渠道异步退款回调报文。
+     * 渠道回调 URL 为 POST /api/refunds/notify/{channel}。
+     */
+    String simulateRefundCallbackBody(String refundNo, String payNo, String channelRefundNo,
+                                      String status = 'SUCCEEDED', boolean dup = false) {
+        groovy.json.JsonOutput.toJson([
+                refundNo: refundNo,
+                payNo: payNo,
+                channelRefundNo: channelRefundNo,
+                status: status,
+                settledAt: System.currentTimeMillis(),
+                dup: dup])
+    }
+
+    /**
+     * 测试辅助：生成带合法签名头的退款回调。
+     * 使用方式：MockChannel.SignatureHeaders(body) 放入 MockHttpHeaders。
+     */
+    Map<String, String> refundCallbackHeaders(String body) {
+        ['X-Mock-Sign': DigestUtils.sha256Hex(body + '|mock-secret')]
     }
 
     /**

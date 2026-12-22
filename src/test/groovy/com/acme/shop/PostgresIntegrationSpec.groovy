@@ -138,12 +138,15 @@ class PostgresIntegrationSpec extends Specification {
         ConnectionOperations connOps = ctx.getBean(ConnectionOperations)
         List<String> tables = []
         List<String> orderCols = []
+        List<String> refundCols = []
         List<Map> history = []
         connOps.executeRead { status ->
             def c = status.connection
             c.createStatement().withCloseable { st ->
                 st.executeQuery("SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'shop_order'")
                         .withCloseable { rs -> while (rs.next()) orderCols << rs.getString(1) }
+                st.executeQuery("SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'shop_refund'")
+                        .withCloseable { rs -> while (rs.next()) refundCols << rs.getString(1) }
                 st.executeQuery("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")
                         .withCloseable { rs -> while (rs.next()) tables << rs.getString(1) }
                 st.executeQuery('SELECT version, success FROM flyway_schema_history ORDER BY installed_rank')
@@ -163,13 +166,15 @@ class PostgresIntegrationSpec extends Specification {
         history.any { it.version == '7' && it.success == true }
         history.any { it.version == '8' && it.success == true }
         history.any { it.version == '9' && it.success == true }
+        history.any { it.version == '10' && it.success == true }
         orderCols.containsAll(['tracking_no', 'fulfilled_at', 'received_at'])
+        refundCols.contains('return_no')
         tables.containsAll([
                 'product', 'inventory_item', 'shop_order', 'order_item', 'cart_item',
                 'stock_reservation', 'idempotency_record', 'outbox_event',
                 'shop_payment', 'payment_callback_receipt', 'payment_ledger', 'shop_refund',
                 'tenant_user', 'refresh_token', 'event_consume_record', 'audit_log',
-                'order_tracking_event'
+                'order_tracking_event', 'order_return'
         ])
     }
 
@@ -482,6 +487,73 @@ class PostgresIntegrationSpec extends Specification {
         trackingView.events[0].occurredAtEpochMilli > 0
 
         cleanup: '发货与确认收货会写 order.fulfilled/order.completed 等 outbox 事件，清掉避免污染外部持久化 PostgreSQL 的后续运行'
+        ctx.getBean(OutboxRepository).deleteAll()
+    }
+
+    def 'PostgreSQL 上售后退货退款：申请-审批-收货-渠道退款并回补库存'() {
+        given:
+        String tenant = "pg-return-${RUN_ID}"
+        def p = setupTenant(tenant, 100).product
+        CartService cart = ctx.getBean(CartService)
+        OrderService orders = ctx.getBean(OrderService)
+        InventoryService inventory = ctx.getBean(InventoryService)
+        com.acme.shop.payment.PaymentService payments = ctx.getBean(com.acme.shop.payment.PaymentService)
+        com.acme.shop.service.OrderReturnService returnService = ctx.getBean(com.acme.shop.service.OrderReturnService)
+        OrderRepository orderRepo = ctx.getBean(OrderRepository)
+        com.acme.shop.repo.OrderReturnRepository returnRepo = ctx.getBean(com.acme.shop.repo.OrderReturnRepository)
+        com.acme.shop.payment.repo.RefundRepository refundRepo = ctx.getBean(com.acme.shop.payment.repo.RefundRepository)
+        OutboxRepository outbox = ctx.getBean(OutboxRepository)
+        EventTypeRegistry registry = ctx.getBean(EventTypeRegistry)
+        def order = tenantContext().runAs(tenant) {
+            cart.addItem(tenant, 'c1', p.sku, 2)
+            orders.create(tenant, 'c1', "pg-return-${RUN_ID}")
+        }
+        tenantContext().runAs(tenant) {
+            def cr = payments.charge(tenant, order.payNo)
+            payments.onCallback(tenant, new com.acme.shop.payment.channel.CallbackResult(
+                    eventId: "EVT-${order.payNo}-SUCCESS", outTradeNo: order.payNo,
+                    channelTradeNo: cr.channelTradeNo, status: 'SUCCESS',
+                    amountCents: order.totalCents, paidAtEpochMilli: System.currentTimeMillis(),
+                    rawBody: '{}', source: 'CALLBACK'))
+            orders.fulfill(tenant, order.orderNo, 'SF-PG-RET')
+        }
+
+        when:
+        def created = tenantContext().runAs(tenant) { returnService.create(tenant, order.orderNo, 'pg-return-reason') }
+        def approved = tenantContext().runAs(tenant) { returnService.approve(tenant, created.returnNo) }
+        def received = tenantContext().runAs(tenant) { returnService.receive(tenant, created.returnNo, 'RETURN-PG-001') }
+        Order orderRow = orderRepo.findByTenantIdAndOrderNo(tenant, order.orderNo).get()
+        com.acme.shop.domain.OrderReturn returnRow = returnRepo.findByTenantIdAndReturnNo(tenant, created.returnNo).get()
+        com.acme.shop.payment.Refund refundRow = refundRepo.findByTenantIdAndRefundNo(tenant, received.refundNo).get()
+        def returnEvents = outbox.findByAggregateTypeAndAggregateIdOrderByIdAsc('RETURN', created.returnNo, tenant)
+        def eventTypes = returnEvents.collect { it.eventType }
+        def refundedEvent = returnEvents.find { it.eventType == 'return.refunded' }
+        def refunded = refundedEvent != null ? registry.fromJson('return.refunded', refundedEvent.payload) : null
+        int afterCancel = tenantContext().runAs(tenant) { inventory.available(tenant, p.id) }
+
+        then:
+        created.status == 'REQUESTED'
+        approved.status == 'APPROVED'
+        approved.approvedAtEpochMilli > 0
+        received.status == 'REFUNDED'
+        received.refundNo != null
+        received.returnTrackingNo == 'RETURN-PG-001'
+        orderRow.status == Order.Status.REFUNDED
+        returnRow.status == com.acme.shop.domain.OrderReturn.Status.REFUNDED
+        returnRow.refundNo == received.refundNo
+        returnRow.receivedAt != null
+        returnRow.refundedAt != null
+        refundRow.status == com.acme.shop.payment.Refund.Status.SUCCEEDED
+        refundRow.returnNo == created.returnNo
+        refundRow.amountCents == order.totalCents
+        afterCancel == 100
+        eventTypes.containsAll(['return.requested', 'return.approved', 'return.received', 'return.refunded'])
+        refunded instanceof com.acme.shop.event.ReturnRefunded
+        refunded.returnNo == created.returnNo
+        refunded.refundNo == received.refundNo
+        refunded.amountCents == order.totalCents
+
+        cleanup: '退货链路会写 outbox 事件，清掉避免污染外部持久化 PostgreSQL 的后续运行'
         ctx.getBean(OutboxRepository).deleteAll()
     }
 

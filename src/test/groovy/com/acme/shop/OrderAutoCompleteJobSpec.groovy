@@ -17,6 +17,7 @@ import com.acme.shop.service.InventoryService
 import com.acme.shop.service.OrderAutoCompleteJob
 import com.acme.shop.service.OrderService
 import com.acme.shop.service.outbox.LocalOutboxRelay
+import com.acme.shop.setting.TenantSettingService
 import com.acme.shop.tenancy.TenantContext
 import io.micronaut.test.extensions.spock.annotation.MicronautTest
 import jakarta.inject.Inject
@@ -47,6 +48,8 @@ class OrderAutoCompleteJobSpec extends Specification {
     @Inject OrderAutoCompleteJob job
     @Inject AuditService audit
     @Inject ObservabilitySupport metrics
+    @Inject TenantSettingService settings
+    @Inject TenantContext tenantCtx
 
     final String runId = UUID.randomUUID().toString().take(8)
     final String tenant = "t-auto-${runId}"
@@ -135,7 +138,7 @@ class OrderAutoCompleteJobSpec extends Specification {
         fulfill(order, 'SF-AUTO-DRY')
         Order row = orderRepo.findByTenantIdAndOrderNo(tenant, order.orderNo).get()
         assert orderRepo.backdateFulfilled(row.id, Instant.now().minus(8, ChronoUnit.DAYS)) == 1
-        def dryJob = new OrderAutoCompleteJob(orderRepo, orders, audit, metrics, '7d', 100, true)
+        def dryJob = new OrderAutoCompleteJob(orderRepo, orders, audit, metrics, settings, tenantCtx, '7d', 100, 50, true)
 
         when:
         def done = dryJob.autoComplete()

@@ -61,6 +61,7 @@ dependencies {
     implementation 'com.nimbusds:nimbus-jose-jwt:9.37.4'
     implementation 'org.mindrot:jbcrypt:0.4'   // BCrypt 密码哈希，轻量无 Spring 依赖
     implementation 'io.projectreactor:reactor-core'
+    implementation 'io.micronaut.redis:micronaut-redis-lettuce'
     implementation 'org.apache.groovy:groovy-json'
     implementation 'ch.qos.logback:logback-classic'
 

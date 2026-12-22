@@ -77,6 +77,11 @@ class Refund {
     @Nullable
     String reason
 
+    /** 售后退货关联单号（v4.7）；普通 PAID 订单退款为空。 */
+    @MappedProperty('return_no')
+    @Nullable
+    String returnNo
+
     @MappedProperty('failure_message')
     @Nullable
     String failureMessage

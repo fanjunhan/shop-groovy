@@ -1,8 +1,11 @@
 package com.acme.shop.payment
 
 import com.acme.shop.domain.Order
+import com.acme.shop.domain.OrderReturn
 import com.acme.shop.dto.RefundView
 import com.acme.shop.error.ApiException
+import com.acme.shop.event.ReturnReceived
+import com.acme.shop.event.ReturnRefunded
 import com.acme.shop.payment.channel.ChannelRouter
 import com.acme.shop.payment.channel.RefundRequest
 import com.acme.shop.payment.channel.RefundResult
@@ -10,11 +13,13 @@ import com.acme.shop.payment.repo.PaymentLedgerRepository
 import com.acme.shop.payment.repo.PaymentRepository
 import com.acme.shop.payment.repo.RefundRepository
 import com.acme.shop.repo.OrderRepository
+import com.acme.shop.repo.OrderReturnRepository
 import com.acme.shop.service.InventoryService
 import com.acme.shop.service.StockReservationSupport
 import com.acme.shop.service.outbox.OutboxAppender
 import groovy.transform.CompileStatic
 import io.micrometer.core.annotation.Timed
+import io.micronaut.core.annotation.Nullable
 import io.micronaut.transaction.TransactionOperations
 import jakarta.inject.Singleton
 import org.slf4j.LoggerFactory
@@ -49,6 +54,7 @@ class RefundService {
     private static final int MAX_REASON_LENGTH = 200
 
     private final RefundRepository refunds
+    private final OrderReturnRepository returns
     private final OrderRepository orders
     private final PaymentRepository payments
     private final PaymentLedgerRepository ledger
@@ -60,6 +66,7 @@ class RefundService {
     private final int rawPayloadMax
 
     RefundService(RefundRepository refunds,
+                  OrderReturnRepository returns,
                   OrderRepository orders,
                   PaymentRepository payments,
                   PaymentLedgerRepository ledger,
@@ -70,6 +77,7 @@ class RefundService {
                   TransactionOperations transactionOperations,
                   @io.micronaut.core.annotation.Nullable @io.micronaut.context.annotation.Property(name = 'shop.payment.raw-payload-max', defaultValue = '2000') int rawPayloadMax) {
         this.refunds = refunds
+        this.returns = returns
         this.orders = orders
         this.payments = payments
         this.ledger = ledger
@@ -140,6 +148,96 @@ class RefundService {
     }
 
     /**
+     * 售后退货退款（v4.7）：对 APPROVED 退货单首次收货，或对 RECEIVED 退货单重试退款。
+     * 事务 A 同步推进订单（RETURN_APPROVED/RETURN_RECEIVED → REFUNDING）与退货单（→ REFUNDING），
+     * 落 PENDING 退款单与 REFUND_REQUESTED 台账；事务外调渠道；事务 B 按结果推进订单/退货单/库存/台账/事件。
+     */
+    @Timed('return.refund')
+    RefundView refundForReturn(String tenantId, String returnNo, @Nullable String returnTrackingNo) {
+        OrderReturn ret = returns.findByTenantIdAndReturnNo(tenantId, returnNo).orElseThrow {
+            new ApiException.NotFound("退货单 $returnNo 不存在", 'RETURN_NOT_FOUND')
+        }
+        Order order = orders.findByTenantIdAndId(tenantId, ret.orderId).orElseThrow {
+            new ApiException.NotFound("订单 ${ret.orderNo} 不存在", 'ORDER_NOT_FOUND')
+        }
+        if (ret.status == OrderReturn.Status.REFUNDED) {
+            return latestReturnSucceeded(tenantId, order, returnNo)
+        }
+        if (ret.status == OrderReturn.Status.REFUNDING) {
+            throw new ApiException.Conflict("退货单 $returnNo 正在退款处理中", 'RETURN_REFUND_IN_PROGRESS')
+        }
+        Order.Status expectedOrderStatus
+        OrderReturn.Status fromReturnStatus
+        if (ret.status == OrderReturn.Status.APPROVED) {
+            expectedOrderStatus = Order.Status.RETURN_APPROVED
+            fromReturnStatus = OrderReturn.Status.APPROVED
+        } else if (ret.status == OrderReturn.Status.RECEIVED) {
+            expectedOrderStatus = Order.Status.RETURN_RECEIVED
+            fromReturnStatus = OrderReturn.Status.RECEIVED
+        } else {
+            throw new ApiException.Conflict("退货单 $returnNo 状态 ${ret.status} 不可收货退款", 'RETURN_NOT_RECEIVABLE')
+        }
+        if (order.status != expectedOrderStatus) {
+            throw new ApiException.Conflict("订单 ${order.orderNo} 状态 ${order.status} 不可执行退货退款",
+                    'RETURN_ORDER_STATE_INVALID')
+        }
+        Payment paid = payments.findByTenantIdAndOrderIdOrderByIdDesc(tenantId, order.id)
+                .find { it.status == Payment.Status.PAID }
+        if (paid == null) {
+            throw new ApiException.Conflict("订单 ${order.orderNo} 未找到已支付的支付单，无法退货退款",
+                    'PAID_PAYMENT_NOT_FOUND')
+        }
+        String why = ret.reason?.trim() ? ret.reason.trim() : 'RETURN_REFUND'
+        if (why.length() > MAX_REASON_LENGTH) {
+            throw new ApiException.BadRequest("退货原因不能超过 ${MAX_REASON_LENGTH} 个字符", 'RETURN_REASON_TOO_LONG')
+        }
+        // 部分退款：用退货单的 refundAmountCents，否则全额
+        long refundAmount = (ret.refundAmountCents != null && ret.refundAmountCents > 0)
+                ? ret.refundAmountCents : paid.payAmountCents
+        String refundNo = generateRefundNo()
+        Instant now = Instant.now()
+        final Refund[] createdRef = new Refund[1]
+        boolean claimed = transactionOperations.executeWrite { status ->
+            if (orders.transition(tenantId, order.id, expectedOrderStatus, Order.Status.REFUNDING, null) != 1) {
+                return false
+            }
+            if (returns.markRefunding(tenantId, ret.id, fromReturnStatus, refundNo, returnTrackingNo, now) != 1) {
+                throw new ApiException.Conflict("退货单 $returnNo 状态已变化，无法开始退款", 'RETURN_STATE_CHANGED')
+            }
+            Refund r = refunds.save(new Refund(
+                    tenantId: tenantId, refundNo: refundNo, orderId: order.id, orderNo: order.orderNo,
+                    paymentId: paid.id, payNo: paid.payNo, customerId: order.customerId,
+                    amountCents: refundAmount, currency: paid.currency, channel: paid.channel,
+                    status: Refund.Status.PENDING, reason: why, returnNo: returnNo))
+            ledger.save(new PaymentLedger(tenantId, paid.id, paid.payNo, paid.orderNo,
+                    PaymentLedger.Action.REFUND_REQUESTED, r.amountCents, r.currency,
+                    paid.channel, paid.channelTradeNo, 'RETURN', why))
+            if (fromReturnStatus == OrderReturn.Status.APPROVED) {
+                outbox.append('RETURN', returnNo, new ReturnReceived(tenantId, returnNo, order.orderNo,
+                        order.customerId, returnTrackingNo, now))
+            }
+            createdRef[0] = r
+            true
+        }
+        if (!claimed) {
+            Order cur = orders.findByTenantIdAndId(tenantId, order.id).orElse(order)
+            OrderReturn curRet = returns.findById(ret.id).orElse(ret)
+            if (curRet.status == OrderReturn.Status.REFUNDED) {
+                return latestReturnSucceeded(tenantId, cur, returnNo)
+            }
+            throw new ApiException.Conflict("退货单 $returnNo 正在退款处理中或状态已变化", 'RETURN_REFUND_IN_PROGRESS')
+        }
+
+        Refund created = createdRef[0]
+        ChannelOutcome outcome = invokeChannel(created, paid)
+        settleRefund(created, paid, outcome)
+        Refund finalR = refunds.findById(created.id).orElse(created)
+        log.info('return refund finished tenant={} returnNo={} orderNo={} refundNo={} status={}',
+                tenantId, returnNo, order.orderNo, finalR.refundNo, finalR.status)
+        RefundView.of(finalR)
+    }
+
+    /**
      * 补偿入口：扫描创建时间早于 cutoff 的 PENDING 退款单，按同一 refundNo 幂等重试渠道并落终态。
      * 多实例并发执行由退款单条件 UPDATE 与渠道幂等共同兜底；单条失败不影响其余记录。
      */
@@ -175,6 +273,48 @@ class RefundService {
         refunds.findByTenantIdAndOrderNoOrderByIdDesc(tenantId, orderNo).collect { RefundView.of(it) }
     }
 
+    /**
+     * 退款回调收敛入口（v4.8）：渠道异步通知退款结果时调用。
+     * 流程：插入回调收据（幂等屏障）→ 查找退款单 → 直接用回调结果落地，跳过同步调渠道。
+     *
+     * @return 本次是否真正推进了退款单状态（false = 重复回调或退款单已非 PENDING）
+     */
+    boolean settleByCallback(String tenantId, com.acme.shop.payment.channel.RefundCallbackResult cb) {
+        if (!cb?.refundNo || !cb?.status) {
+            log.warn('refund callback ignored: missing refundNo or status')
+            return false
+        }
+        Refund refund = refunds.findByTenantIdAndRefundNo(tenantId, cb.refundNo).orElse(null)
+        if (refund == null) {
+            log.warn('refund callback ignored: refund not found refundNo={}', cb.refundNo)
+            return false
+        }
+        if (refund.status != Refund.Status.PENDING) {
+            log.info('refund callback idempotent: refund already settled refundNo={} status={}', refund.refundNo, refund.status)
+            return false
+        }
+        Payment paid = payments.findById(refund.paymentId).orElse(null)
+        if (paid == null) {
+            log.error('refund callback: payment missing refundNo={} paymentId={}', refund.refundNo, refund.paymentId)
+            return false
+        }
+        boolean ok = cb.status == 'SUCCEEDED'
+        String raw = cb.rawBody?.take(Math.max(1, rawPayloadMax))
+        String failure = ok ? null : (cb.message ?: 'REFUND_FAILED')
+        ChannelOutcome outcome = new ChannelOutcome(
+                new RefundResult(refundNo: refund.refundNo, channelRefundNo: cb.channelRefundNo,
+                        status: ok ? 'SUCCEEDED' : 'FAILED', message: cb.message, rawResponse: raw),
+                null)
+        settleRefund(refund, paid, outcome)
+        Refund after = refunds.findById(refund.id).orElse(refund)
+        if (after.status != Refund.Status.PENDING) {
+            log.warn('refund callback settled refundNo={} status={}', after.refundNo, after.status)
+            return true
+        }
+        log.info('refund callback no-op (already settled by concurrent process) refundNo={}', refund.refundNo)
+        false
+    }
+
     /** 事务外调用渠道退款；异常收敛为 error 字段，不向上抛（由事务 B 落 FAILED 并回滚订单）。 */
     private ChannelOutcome invokeChannel(Refund refund, Payment paid) {
         try {
@@ -204,39 +344,71 @@ class RefundService {
         final String channelRefundNo = result?.channelRefundNo
         final String failure = outcome.error ?: (result?.message ?: 'REFUND_FAILED')
         final String raw = PaymentLedger.truncate(result?.rawResponse, rawPayloadMax)
+        final Instant now = Instant.now()
 
         transactionOperations.executeWrite { status ->
             Refund cur = refunds.findById(refundId).orElse(null)
             if (cur == null || cur.status != Refund.Status.PENDING) {
                 return false
             }
+            final boolean isReturn = cur.returnNo != null
+            final boolean isPartial = cur.amountCents < paid.payAmountCents // 部分退款：金额 < 订单金额
+            final String ledgerSource = isReturn ? 'RETURN' : 'REFUND'
             if (ok) {
-                if (refunds.markSucceeded(tenantId, cur.id, channelRefundNo, Instant.now()) != 1) {
+                if (refunds.markSucceeded(tenantId, cur.id, channelRefundNo, now) != 1) {
                     return false
                 }
-                orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.REFUNDED, null)
-                stockSupport.restockByOrder(tenantId, orderId, inventory, 'refund')
+                if (isReturn) {
+                    if (returns.markRefunded(tenantId, cur.returnNo, cur.refundNo, now) != 1) {
+                        throw new ApiException.Conflict("退货单 ${cur.returnNo} 状态已变化，无法完成退款", 'RETURN_STATE_CHANGED')
+                    }
+                    outbox.append('RETURN', cur.returnNo, new ReturnRefunded(tenantId, cur.returnNo, cur.orderNo,
+                            cur.customerId, cur.refundNo, cur.amountCents, cur.currency))
+                }
+                // 全额退款：订单 → REFUNDED + 库存回补；部分退款：订单保持 RETURN_RECEIVED，不自动回补库存
+                if (!isPartial) {
+                    orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.REFUNDED, null)
+                    stockSupport.restockByOrder(tenantId, orderId, inventory, 'refund')
+                } else {
+                    orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.RETURN_RECEIVED, null)
+                }
                 ledger.save(new PaymentLedger(tenantId, paid.id, paid.payNo, paid.orderNo,
                         PaymentLedger.Action.REFUNDED, cur.amountCents, cur.currency,
-                        paid.channel, channelRefundNo, 'REFUND', raw))
+                        paid.channel, channelRefundNo, ledgerSource, raw))
                 outbox.append('ORDER', orderId, new RefundSucceeded(tenantId, cur.refundNo, cur.orderNo,
                         cur.payNo, cur.customerId, cur.amountCents, cur.currency, cur.channel,
                         channelRefundNo, cur.reason))
                 true
             } else {
-                if (refunds.markFailed(tenantId, cur.id, failure, Instant.now()) != 1) {
+                if (refunds.markFailed(tenantId, cur.id, failure, now) != 1) {
                     return false
                 }
-                orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.PAID, null)
+                if (isReturn) {
+                    if (returns.markRefundFailed(tenantId, cur.returnNo, cur.refundNo, failure, now) != 1) {
+                        throw new ApiException.Conflict("退货单 ${cur.returnNo} 状态已变化，无法记录退款失败", 'RETURN_STATE_CHANGED')
+                    }
+                    orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.RETURN_RECEIVED, null)
+                } else {
+                    orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.PAID, null)
+                }
                 ledger.save(new PaymentLedger(tenantId, paid.id, paid.payNo, paid.orderNo,
                         PaymentLedger.Action.REFUND_FAILED, 0L, cur.currency,
-                        paid.channel, paid.channelTradeNo, 'REFUND', failure))
+                        paid.channel, paid.channelTradeNo, ledgerSource, failure))
                 outbox.append('PAYMENT', paid.id, new RefundFailed(tenantId, cur.refundNo, cur.orderNo,
                         cur.payNo, cur.customerId, cur.amountCents, cur.currency, cur.channel,
                         'REFUND_FAILED', failure))
                 false
             }
         }
+    }
+
+    private RefundView latestReturnSucceeded(String tenantId, Order order, String returnNo) {
+        Refund existing = refunds.findByTenantIdAndOrderIdOrderByIdDesc(tenantId, order.id)
+                .find { it.status == Refund.Status.SUCCEEDED && it.returnNo == returnNo }
+        if (existing == null) {
+            throw new ApiException.Conflict("退货单 $returnNo 已退款但未找到成功退款单，请人工排查", 'RETURN_STATE_INVALID')
+        }
+        RefundView.of(existing)
     }
 
     private RefundView latestSucceeded(String tenantId, Order order) {

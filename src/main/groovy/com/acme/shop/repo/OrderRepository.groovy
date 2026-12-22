@@ -125,12 +125,26 @@ interface OrderRepository extends CrudRepository<Order, Long> {
               LIMIT :limit''')
     List<Order> findStalePendingOrders(Instant deadline, int limit)
 
-    /** 自动确认收货扫描：取发货时间超过截止时刻的 FULFILLED 订单。 */
+    /** 自动确认收货扫描：取发货时间超过截止时刻的 FULFILLED 订单（全租户）。 */
     @Query('''SELECT * FROM shop_order
               WHERE status = 'FULFILLED' AND fulfilled_at IS NOT NULL AND fulfilled_at < :cutoff
               ORDER BY fulfilled_at, id
               LIMIT :limit''')
     List<Order> findFulfilledBefore(Instant cutoff, int limit)
+
+    /** 自动确认收货扫描：指定租户的 FULFILLED 订单（v4.8 租户级配置用）。 */
+    @Query('''SELECT * FROM shop_order
+              WHERE tenant_id = :tenantId
+                AND status = 'FULFILLED' AND fulfilled_at IS NOT NULL AND fulfilled_at < :cutoff
+              ORDER BY fulfilled_at, id
+              LIMIT :limit''')
+    List<Order> findFulfilledByTenantBefore(String tenantId, Instant cutoff, int limit)
+
+    /** 自动确认收货：取有 FULFILLED 订单的租户列表（按租户级配置扫描用）。 */
+    @Query('''SELECT DISTINCT tenant_id FROM shop_order
+              WHERE status = 'FULFILLED' AND fulfilled_at IS NOT NULL
+              LIMIT :limit''')
+    List<String> findTenantsWithFulfilledOrders(int limit)
 
     /** 兼容 v3 的旧扫描：CREATED 超时订单（v3.1 起新单不再停留于 CREATED，保留给存量数据收敛）。 */
     @Query('''SELECT * FROM shop_order
@@ -142,4 +156,22 @@ interface OrderRepository extends CrudRepository<Order, Long> {
     /** 运维：统计各状态数量（低基数，可进指标）。 */
     @Query('SELECT status, COUNT(*) FROM shop_order WHERE tenant_id = :tenantId GROUP BY status')
     List<Object[]> countByStatusForTenant(String tenantId)
+
+    /** 承运商物流自动同步：取 FULFILLED/COMPLETED 状态、有承运商和物流单号的订单。 */
+    @Query('''SELECT * FROM shop_order
+              WHERE tenant_id = :tenantId
+                AND status IN ('FULFILLED', 'COMPLETED')
+                AND carrier IS NOT NULL AND carrier != ''
+                AND tracking_no IS NOT NULL AND tracking_no != ''
+              ORDER BY COALESCE(fulfilled_at, created_at)
+              LIMIT :limit''')
+    List<Order> findActiveForCarrierSync(String tenantId, int limit)
+
+    /** 承运商同步：取有活跃物流订单的租户列表。 */
+    @Query('''SELECT DISTINCT tenant_id FROM shop_order
+              WHERE status IN ('FULFILLED', 'COMPLETED')
+                AND carrier IS NOT NULL AND carrier != ''
+                AND tracking_no IS NOT NULL AND tracking_no != ''
+              LIMIT :limit''')
+    List<String> findTenantsWithActiveTracking(int limit)
 }

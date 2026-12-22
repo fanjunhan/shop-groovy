@@ -18,6 +18,7 @@ class RefundView {
     long amountCents
     String currency
     @Nullable String reason
+    @Nullable String returnNo
     @Nullable String channelRefundNo
     @Nullable String failureMessage
     Long createdAtEpochMilli
@@ -34,6 +35,7 @@ class RefundView {
                 amountCents: r.amountCents,
                 currency: r.currency,
                 reason: r.reason,
+                returnNo: r.returnNo,
                 channelRefundNo: r.channelRefundNo,
                 failureMessage: r.failureMessage,
                 createdAtEpochMilli: r.createdAt?.toEpochMilli(),

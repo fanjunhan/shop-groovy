@@ -10,7 +10,7 @@ import io.micronaut.core.annotation.Nullable
  * <p>实现方必须遵守三条铁律：
  * <ol>
  *   <li>{@link #create} 必须幂等：同一个 outTradeNo 重复调用要返回同一笔渠道交易，不重复下单；</li>
- *   <li>{@link #verifyCallback} 必须先验签再返回，验签失败抛异常，绝不解析未验签的业务字段；</li>
+ *   <li>{@link #verifyCallback} / {@link #verifyRefundCallback} 必须先验签再返回，验签失败抛异常，绝不解析未验签的业务字段；</li>
  *   <li>不做任何本地事务内的网络调用 —— 渠道调用一律在事务外，结果由回调或查单回填。</li>
  * </ol>
  */
@@ -37,10 +37,18 @@ interface PaymentChannel {
     ChannelQueryResult query(String outTradeNo)
 
     /**
-     * 验签并解析回调。验签失败必须抛 ApiException.BadRequest('CALLBACK_VERIFY_FAILED')。
+     * 验签并解析<b>支付</b>回调。验签失败必须抛 ApiException.BadRequest('CALLBACK_VERIFY_FAILED')。
      * @return 解析后的回调；签名重复/重放由调用方按 eventId 幂等表拦截
      */
     CallbackResult verifyCallback(String rawBody, Map<String, String> headers)
+
+    /**
+     * 验签并解析<b>退款</b>回调。验签失败必须抛 ApiException.BadRequest('CALLBACK_VERIFY_FAILED')。
+     * 默认实现返回 null 表示该渠道不支持异步退款通知。
+     * @return 解析后的退款回调；签名重复/重放由调用方按 eventId 幂等表拦截
+     */
+    @Nullable
+    RefundCallbackResult verifyRefundCallback(String rawBody, Map<String, String> headers)
 
     /** 关单（用户未支付时释放渠道侧预占）。幂等，渠道不支持时返回 false。 */
     boolean close(String outTradeNo)

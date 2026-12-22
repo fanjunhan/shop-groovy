@@ -53,7 +53,7 @@ class AuthService {
     private final RefreshTokenRepository refreshTokens
     private final TransactionOperations transactionOperations
     private final AuditService audit
-    private final AuthRateLimiter rateLimiter
+    private final AuthRateLimitStrategy rateLimiter
     private final String jwtSecret
     private final long accessTokenTtlSeconds
     private final long refreshTokenTtlSeconds
@@ -64,7 +64,7 @@ class AuthService {
                 RefreshTokenRepository refreshTokens,
                 TransactionOperations transactionOperations,
                 AuditService audit,
-                AuthRateLimiter rateLimiter,
+                AuthRateLimitStrategy rateLimiter,
                 @Value('${shop.auth.jwt-secret:local-dev-secret-change-me-32chars-minimum!!}') String jwtSecret,
                 @Value('${shop.auth.access-token-ttl:3600}') long accessTokenTtlSeconds,
                 @Value('${shop.auth.refresh-token-ttl:2592000}') long refreshTokenTtlSeconds,

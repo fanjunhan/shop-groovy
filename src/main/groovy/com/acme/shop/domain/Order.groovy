@@ -13,9 +13,10 @@ import java.time.Instant
  *
  * <pre>
  *   PENDING_STOCK ──▶ PAID ──▶ FULFILLED ──▶ COMPLETED（用户确认收货）
- *        │              │
- *        ├──▶ CANCELLED ◀┘        （库存不足 / 用户取消）
- *        └──▶ EXPIRED             （对账判定：超时未确认，库存已按预留释放）
+ *        │              │             │              │
+ *        ├──▶ CANCELLED ◀┘             └──▶ RETURN_REQUESTED ──▶ RETURN_APPROVED ──▶ RETURN_RECEIVED
+ *        │                                     │                                        │
+ *        └──▶ EXPIRED                          └── 拒绝后恢复原 FULFILLED/COMPLETED    └──▶ REFUNDING ──▶ REFUNDED
  * </pre>
  *
  * <p>v3 只有 CREATED → PAID，问题是「扣库存」与「落单」之间以及「落单」「改状态」之间
@@ -39,6 +40,12 @@ class Order {
         FULFILLED,
         /** 用户确认收货，交易完成，终态（v4.4） */
         COMPLETED,
+        /** 已发货/已完成订单发起退货申请，等待审核（v4.7） */
+        RETURN_REQUESTED,
+        /** 退货申请已批准，等待寄回/收货（v4.7） */
+        RETURN_APPROVED,
+        /** 已收到退货但渠道退款未成功，可重试退款（v4.7） */
+        RETURN_RECEIVED,
         /** 已发起退款，等待渠道结果（占用中，禁止重复退款） */
         REFUNDING,
         /** 全额退款完成，终态 */
@@ -86,6 +93,11 @@ class Order {
     @MappedProperty('tracking_no')
     @Nullable
     String trackingNo
+
+    /** 承运商标识（v4.8，用于自动同步物流轨迹） */
+    @MappedProperty('carrier')
+    @Nullable
+    String carrier
 
     /** 发货时间（v4.3） */
     @MappedProperty('fulfilled_at')

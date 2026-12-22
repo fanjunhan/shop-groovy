@@ -13,4 +13,9 @@ interface OrderTrackingEventRepository extends CrudRepository<OrderTrackingEvent
               WHERE tenant_id = :tenantId AND order_no = :orderNo
               ORDER BY occurred_at ASC, id ASC''')
     List<OrderTrackingEvent> findEvents(String tenantId, String orderNo)
+
+    /** 承运商自动同步去重：同一 carrierEventId 只追加一次。 */
+    boolean existsByTenantIdAndCarrierEventId(String tenantId, String carrierEventId)
+
+    Optional<OrderTrackingEvent> findByTenantIdAndCarrierEventId(String tenantId, String carrierEventId)
 }

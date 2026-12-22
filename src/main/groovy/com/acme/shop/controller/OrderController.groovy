@@ -6,10 +6,12 @@ import com.acme.shop.dto.OrderSummary
 import com.acme.shop.dto.OrderTrackingView
 import com.acme.shop.dto.Page
 import com.acme.shop.dto.RefundView
+import com.acme.shop.dto.ReturnView
 import com.acme.shop.error.ApiException
 import com.acme.shop.payment.RefundService
 import com.acme.shop.service.AuditService
 import com.acme.shop.service.OrderQueryService
+import com.acme.shop.service.OrderReturnService
 import com.acme.shop.service.OrderService
 import com.acme.shop.service.OrderTrackingService
 import com.acme.shop.tenancy.AccessControl
@@ -42,16 +44,19 @@ class OrderController {
     private final OrderService orders
     private final RefundService refunds
     private final OrderTrackingService tracking
+    private final OrderReturnService returnOrders
     private final AuditService audit
     private final TenantContext tenantContext
     private final AccessControl access
 
     OrderController(OrderQueryService query, OrderService orders, RefundService refunds, OrderTrackingService tracking,
-                    AuditService audit, TenantContext tenantContext, AccessControl access) {
+                    OrderReturnService returnOrders, AuditService audit, TenantContext tenantContext,
+                    AccessControl access) {
         this.query = query
         this.orders = orders
         this.refunds = refunds
         this.tracking = tracking
+        this.returnOrders = returnOrders
         this.audit = audit
         this.tenantContext = tenantContext
         this.access = access
@@ -180,5 +185,31 @@ class OrderController {
         def current = query.detail(tenant, orderNo)
         access.assertOwner(current.customerId)
         refunds.listByOrder(tenant, orderNo)
+    }
+
+    /**
+     * 售后退货申请（v4.7）：仅 FULFILLED/COMPLETED 订单可申请，归属用户或 ADMIN 可操作；
+     * 申请后订单进入 RETURN_REQUESTED，等待 ADMIN 审批。
+     */
+    @Post('/{orderNo}/returns')
+    ReturnView requestReturn(@PathVariable String orderNo,
+                             @QueryValue(defaultValue = 'USER_RETURN') String reason) {
+        String tenant = tenantContext.require()
+        def current = query.detail(tenant, orderNo)
+        access.assertOwner(current.customerId)
+        def result = returnOrders.create(tenant, orderNo, reason)
+        def actor = access.requireUser()
+        audit.record(tenant, actor.userId, actor.username, actor.role, 'RETURN_REQUESTED', 'RETURN', result.returnNo,
+                "orderNo=${orderNo}; status=${result.status}; reason=${result.reason}; customerId=${current.customerId}")
+        result
+    }
+
+    /** 某订单的退货记录（按 id 倒序）。 */
+    @Get('/{orderNo}/returns')
+    List<ReturnView> returnList(@PathVariable String orderNo) {
+        String tenant = tenantContext.require()
+        def current = query.detail(tenant, orderNo)
+        access.assertOwner(current.customerId)
+        returnOrders.listByOrder(tenant, orderNo)
     }
 }

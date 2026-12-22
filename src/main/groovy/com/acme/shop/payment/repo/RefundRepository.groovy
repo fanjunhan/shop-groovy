@@ -16,6 +16,9 @@ import java.time.Instant
 @JdbcRepository(dialect = Dialect.ANSI)
 interface RefundRepository extends CrudRepository<Refund, Long> {
 
+    /** 回调用：渠道不带租户头，必须通过 refundNo 反查。 */
+    Optional<Refund> findByRefundNo(String refundNo)
+
     Optional<Refund> findByTenantIdAndRefundNo(String tenantId, String refundNo)
 
     List<Refund> findByTenantIdAndOrderIdOrderByIdDesc(String tenantId, Long orderId)

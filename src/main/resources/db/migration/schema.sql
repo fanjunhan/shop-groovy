@@ -59,6 +59,34 @@ CREATE TABLE IF NOT EXISTS order_tracking_event (
 );
 CREATE INDEX IF NOT EXISTS idx_tracking_tenant_order ON order_tracking_event(tenant_id, order_no, occurred_at, id);
 
+-- v4.7 售后退货单（本地 H2；PostgreSQL 部分唯一索引见 V10）
+CREATE TABLE IF NOT EXISTS order_return (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id VARCHAR(32) NOT NULL,
+  return_no VARCHAR(40) NOT NULL,
+  order_id BIGINT NOT NULL,
+  order_no VARCHAR(40) NOT NULL,
+  customer_id VARCHAR(64) NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'REQUESTED',
+  previous_order_status VARCHAR(20) NOT NULL,
+  reason VARCHAR(200) NULL,
+  reject_reason VARCHAR(200) NULL,
+  return_tracking_no VARCHAR(64) NULL,
+  refund_no VARCHAR(40) NULL,
+  failure_message VARCHAR(300) NULL,
+  approved_at TIMESTAMP NULL,
+  rejected_at TIMESTAMP NULL,
+  received_at TIMESTAMP NULL,
+  refunded_at TIMESTAMP NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  version INT DEFAULT 0,
+  CONSTRAINT uk_return_tenant_no UNIQUE (tenant_id, return_no)
+);
+CREATE INDEX IF NOT EXISTS idx_return_tenant_order ON order_return(tenant_id, order_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_return_tenant_status ON order_return(tenant_id, status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_return_tenant_customer ON order_return(tenant_id, customer_id, id DESC);
+
 CREATE TABLE IF NOT EXISTS order_item (
   id BIGINT AUTO_INCREMENT PRIMARY KEY,
   tenant_id VARCHAR(32) NOT NULL,
@@ -250,6 +278,7 @@ CREATE TABLE IF NOT EXISTS shop_refund (
   channel_refund_no  VARCHAR(96),
   status             VARCHAR(16)  NOT NULL DEFAULT 'PENDING',  -- PENDING|SUCCEEDED|FAILED
   reason             VARCHAR(200),
+  return_no          VARCHAR(40) NULL,
   failure_message    VARCHAR(300),
   created_at         TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
   updated_at         TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
@@ -267,6 +296,7 @@ CREATE INDEX IF NOT EXISTS idx_refund_tenant_created ON shop_refund(tenant_id, c
 CREATE INDEX IF NOT EXISTS idx_refund_tenant_customer_created ON shop_refund(tenant_id, customer_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_refund_tenant_status ON shop_refund(tenant_id, status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_refund_pay_no ON shop_refund(tenant_id, pay_no, id DESC);
+CREATE INDEX IF NOT EXISTS idx_refund_return_no ON shop_refund(tenant_id, return_no);
 
 -- H2 不支持部分索引（WHERE 子句），上面两条在 H2 下会建全量唯一索引或报错，
 -- 属预期差异：本地测试依赖实体层校验兜底，生产 PostgreSQL 才有真正的部分索引语义。
@@ -358,3 +388,48 @@ CREATE INDEX IF NOT EXISTS idx_audit_tenant_action_created ON audit_log(tenant_i
 CREATE INDEX IF NOT EXISTS idx_audit_tenant_actor_created ON audit_log(tenant_id, actor_user_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_tenant_resource ON audit_log(tenant_id, resource_type, resource_id, id DESC);
 
+-- ============================================================
+-- v4.8 新增：退款回调幂等、承运商物流自动同步、租户级配置
+-- ============================================================
+
+-- P2：退款回调收据
+CREATE TABLE IF NOT EXISTS refund_callback_receipt (
+  id            BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id     VARCHAR(32) NOT NULL,
+  refund_no     VARCHAR(40) NOT NULL,
+  channel       VARCHAR(24) NOT NULL,
+  event_id      VARCHAR(96) NOT NULL,
+  outcome       VARCHAR(24) NOT NULL,
+  created_at    TIMESTAMP   DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uk_refund_callback_event UNIQUE (tenant_id, channel, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rcb_refund ON refund_callback_receipt(refund_no, id);
+
+-- P3：shop_order 增加承运商列
+ALTER TABLE shop_order ADD COLUMN carrier VARCHAR(24);
+CREATE INDEX IF NOT EXISTS idx_order_carrier ON shop_order(tenant_id, carrier, status);
+
+-- P3：order_tracking_event 增加承运商事件ID
+ALTER TABLE order_tracking_event ADD COLUMN carrier_event_id VARCHAR(96);
+CREATE INDEX IF NOT EXISTS idx_tracking_carrier_event ON order_tracking_event(tenant_id, carrier_event_id);
+
+-- P4：租户级配置
+CREATE TABLE IF NOT EXISTS tenant_setting (
+  id            BIGINT AUTO_INCREMENT PRIMARY KEY,
+  tenant_id     VARCHAR(32) NOT NULL,
+  setting_key   VARCHAR(64) NOT NULL,
+  setting_value VARCHAR(500) NOT NULL,
+  description   VARCHAR(200),
+  created_at    TIMESTAMP   DEFAULT CURRENT_TIMESTAMP,
+  updated_at    TIMESTAMP   DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uk_tenant_setting UNIQUE (tenant_id, setting_key)
+);
+CREATE INDEX IF NOT EXISTS idx_setting_tenant ON tenant_setting(tenant_id);
+
+-- ============================================================
+-- v4.10 新增：部分金额退货退款
+-- ============================================================
+
+ALTER TABLE order_return ADD COLUMN IF NOT EXISTS refund_amount_cents BIGINT;
+ALTER TABLE order_return ADD COLUMN IF NOT EXISTS order_amount_cents BIGINT;
+CREATE INDEX IF NOT EXISTS idx_return_refund_amount ON order_return(tenant_id, refund_amount_cents);

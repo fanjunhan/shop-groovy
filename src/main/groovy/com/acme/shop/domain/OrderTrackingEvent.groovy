@@ -44,6 +44,11 @@ class OrderTrackingEvent {
     @MappedProperty('occurred_at')
     Instant occurredAt
 
+    /** 承运商事件ID，用于物流自动同步去重（v4.8） */
+    @MappedProperty('carrier_event_id')
+    @Nullable
+    String carrierEventId
+
     @MappedProperty('created_at')
     Instant createdAt = Instant.now()
 
