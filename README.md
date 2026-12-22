@@ -1,6 +1,6 @@
-# micronaut-groovy-shop v4.10
+# micronaut-groovy-shop v4.11
 
-基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、订单/支付单/退款单查询与取消、履约发货、物流轨迹查询、确认收货与自动确认收货、售后退货退款、**部分金额退货退款**、**渠道异步退款回调自动收敛**、**每日渠道对账**、**Redis 全局限流**、**物流轨迹承运商自动同步**、**自动确认收货租户级配置**、对账、事务性发件箱、SQS 事件消费、操作审计日志、管理端 RBAC、登录失败限流和 JWT 身份授权（refresh token 轮换 / 登出与禁用即时失效）。
+基于 **Micronaut 5.2 + Groovy 5.1.4 + JDK 25** 的多租户电商示例后端，包含商品、库存、购物车、下单、支付、订单/支付单/退款单查询与取消、履约发货、物流轨迹查询、确认收货与自动确认收货、售后退货退款、**部分金额退货退款**、**渠道异步退款回调自动收敛**、**每日渠道对账**、**Redis 全局限流**、**物流轨迹承运商自动同步**、**自动确认收货租户级配置**、**订单超时自动清理（支付超时 + 发货超时）**、对账、事务性发件箱、SQS 事件消费、操作审计日志、管理端 RBAC、登录失败限流和 JWT 身份授权（refresh token 轮换 / 登出与禁用即时失效）。
 
 当前代码已在 Windows / JDK 25 下完成构建和 HTTP 链路验证：
 
@@ -22,6 +22,7 @@
 | 物流轨迹承运商自动同步 | `TrackingCarrier` SPI + `CarrierRouter` + `CarrierTrackingSyncJob` | 承运商 SPI（如 SF/YTO）按 `name()` 注册，定时任务每 10 分钟扫描 FULFILLED/COMPLETED 且配置了承运商的订单，调用 `carrier.query(trackingNo)` 拉取轨迹按 `carrierEventId` 去重后追加到本地 `order_tracking_event` 表；支持 `dry-run` 与租户级逐批同步 |
 | 自动确认收货租户级配置 | `TenantSetting` KV 表 + `TenantSettingService` + `OrderAutoCompleteJob` 改造 | 每个租户可独立配置 `auto_complete.enabled`（开关）和 `auto_complete.after`（秒/分/时/天，覆盖全局默认 7 天）；Job 按租户各自配置扫描 FULFILLED 订单，某租户关闭后不再自动确认 |
 | 部分金额退货退款 | `OrderReturnService.create` + `RefundService.settleRefund` | 退货申请时可指定 `refundAmountCents`（0 < amount ≤ 订单金额），渠道退款用退货单退款金额；成功后订单保持 `RETURN_RECEIVED`（不是 `REFUNDED`），**不自动回补库存**（需 Admin 人工处理库存恢复）；全额退货退款路径不受影响 |
+| 订单超时自动清理 | `OrderTimeoutJob`（v4.11）+ `OrderRepository.findExpiredPendingOrders/findStalePaidOrders` | 两类业务超时自动收敛：<b>1)</b> <b>支付超时</b>——`PENDING_STOCK` 且 `expires_at` 已过（用户下单后通常 30 分钟未付款），自动释放预留库存、订单置 `EXPIRED` 并发出 `order.expired`；<b>2)</b> <b>发货超时</b>——`PAID` 超过发货窗口（默认 7 天）仍未推进到 `FULFILLED`，自动取消订单并触发 `RefundService.refund` 渠道退款，退款失败不回滚取消、由 `RefundReconciliationJob` 继续收敛；两类都走条件 UPDATE 防并发重复，支持 `dry-run` 与开关独立控制 |
 | 订单履约与确认收货 | `AdminOrderController` + `OrderService.fulfill` / `OrderService.confirmReceipt` | 仅 ADMIN 可将 `PAID` 订单发货为 `FULFILLED`（记录 `trackingNo` / `fulfilledAt`，写 `ORDER_FULFILLED` 审计并发出 `order.fulfilled`）；订单归属用户或 ADMIN 可确认收货 `FULFILLED → COMPLETED`（记录 `receivedAt`，写 `ORDER_COMPLETED` 审计并发出 `order.completed`）；条件迁移并发只成功一次，`FULFILLED`/`COMPLETED` 均不可直接退款或取消，需走售后退货流程 |
 | 售后退货退款 | `OrderReturnService` + `AdminReturnController` + `RefundService.refundForReturn` | `FULFILLED`/`COMPLETED` 订单可由归属用户或 ADMIN 申请全额退货，ADMIN 审批/拒绝；收货时复用退款渠道 SPI，成功回补库存并写 `refund.succeeded`/`return.refunded` 事件，失败进入 `RECEIVED`/`RETURN_RECEIVED` 可重试；悬挂 PENDING 退款由 `RefundReconciliationJob` 收敛并同步退货单状态 |
 | 自动确认收货 | `OrderAutoCompleteJob` + `OrderRepository.findFulfilledBefore` | 定时扫描发货超过 `shop.order.auto-complete.after`（默认 7 天）的 `FULFILLED` 订单，调用确认收货条件迁移为 `COMPLETED` 并写收货字段、`order.completed` 事件与 `SYSTEM` 审计；支持批量、`dry-run` 与多实例幂等 |
@@ -697,6 +698,13 @@ $env:TEST_PG_PASSWORD = 'your-password'
 | `shop.carrier.tracking.sync.batch-size` | `50` | 每租户每轮最多同步的订单数 |
 | `shop.carrier.tracking.sync.tenant-batch` | `20` | 每轮最多扫描的活跃租户数 |
 | `shop.carrier.tracking.sync.dry-run` | `false` | 只记录命中，不追加轨迹 |
+| `shop.order.timeout-interval` | `60s` | 订单超时清理 Job 执行间隔 |
+| `shop.order.payment-timeout-enabled` | `true` | 是否启用支付超时清理（PENDING_STOCK 超过 expiresAt 未付款） |
+| `shop.order.payment-timeout-batch` | `200` | 每轮最多清理的支付超时订单数 |
+| `shop.order.ship-timeout-enabled` | `true` | 是否启用发货超时清理（PAID 超过发货窗口未发货） |
+| `shop.order.ship-timeout` | `7d` | PAID 订单超过此时长未发货则自动取消退款（支持秒/分/时/天） |
+| `shop.order.ship-timeout-batch` | `50` | 每轮最多清理的发货超时订单数（涉及渠道调用，批量要小） |
+| `shop.order.timeout-dry-run` | `false` | 只记录命中和指标，不执行迁移/退款 |
 
 > `shop.tenant.header`、`shop.tenant.default`、`shop.tenant.require-header` 目前只是保留配置；实际鉴权由 `TenantFilter` 和 `shop.auth.*` 控制，不能把 `REQUIRE_TENANT=false` 当作关闭鉴权的开关。
 

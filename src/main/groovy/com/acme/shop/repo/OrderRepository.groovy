@@ -125,6 +125,26 @@ interface OrderRepository extends CrudRepository<Order, Long> {
               LIMIT :limit''')
     List<Order> findStalePendingOrders(Instant deadline, int limit)
 
+    /**
+     * 支付超时扫描（v4.11）：PENDING_STOCK 且 expires_at 已过。
+     * 用户下单后超过支付窗口（通常 30 分钟）未完成支付，预留库存应自动释放。
+     */
+    @Query('''SELECT * FROM shop_order
+              WHERE status = 'PENDING_STOCK' AND expires_at IS NOT NULL AND expires_at < :now
+              ORDER BY expires_at, id
+              LIMIT :limit''')
+    List<Order> findExpiredPendingOrders(Instant now, int limit)
+
+    /**
+     * 发货超时扫描（v4.11）：PAID 超过发货窗口未发货。
+     * 商家在 N 天内未将订单从 PAID 推进到 FULFILLED，订单自动取消并触发退款。
+     */
+    @Query('''SELECT * FROM shop_order
+              WHERE status = 'PAID' AND created_at < :deadline
+              ORDER BY created_at, id
+              LIMIT :limit''')
+    List<Order> findStalePaidOrders(Instant deadline, int limit)
+
     /** 自动确认收货扫描：取发货时间超过截止时刻的 FULFILLED 订单（全租户）。 */
     @Query('''SELECT * FROM shop_order
               WHERE status = 'FULFILLED' AND fulfilled_at IS NOT NULL AND fulfilled_at < :cutoff
