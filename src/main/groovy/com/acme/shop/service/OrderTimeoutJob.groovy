@@ -144,30 +144,24 @@ class OrderTimeoutJob {
                 metrics.reconciliation('SHIP_TIMEOUT_DRY')
                 continue
             }
-            // 先抢状态迁移，避免与正常发货/用户取消并发
-            int moved = orders.transition(o.tenantId, o.id,
-                    Order.Status.PAID, Order.Status.CANCELLED, 'SHIP_TIMEOUT')
-            if (moved != 1) {
-                metrics.reconciliation('SHIP_TIMEOUT_SKIP')
-                continue
-            }
+            // 先调用退款（订单此时仍是 PAID，refund() 前置检查能通过）。
+            // refund() 内部会推进 PAID→REFUNDING→REFUNDED 并回补库存。
+            // 退款成功后订单已是 REFUNDED，不需要再手动置 CANCELLED。
+            // 退款失败时订单仍为 PAID，下一轮 Job 会再次扫描重试。
             try {
-                // 触发渠道全额退款（RefundService.refund 会推进 PAID→REFUNDING→REFUNDED
-                // 并回补库存；但订单状态已被上面的 transition 改成 CANCELLED，这里需要
-                // 注意 RefundService 内部 settleRefund 尝试把订单从 REFUNDING→REFUNDED 时
-                // 会因为订单已是 CANCELLED 而竞争失败——这是安全的，最终订单停在 CANCELLED
-                // 退款异步收敛靠 RefundReconciliationJob 继续推进）
                 refundService.refund(o.tenantId, o.orderNo, 'SHIP_TIMEOUT_AUTO')
-                metrics.reconciliation('SHIP_TIMEOUT_REFUNDING')
+                metrics.reconciliation('SHIP_TIMEOUT_REFUNDED')
+                // 退款成功后才发 cancelled 事件（下游据此判断取消+退款已完成）
+                outbox.append('ORDER', o.id, new OrderCancelled(o.tenantId, o.orderNo, o.customerId, 'SHIP_TIMEOUT'))
+                cancelled++
+                log.info('order {} cancelled by ship-timeout, refund succeeded', o.orderNo)
             } catch (Exception e) {
-                // 退款调用失败不回滚订单取消——订单已 CANCELLED，退款会被
-                // RefundReconciliationJob 扫到重试。这里只记日志和 outbox
-                log.error('ship-timeout: refund failed for cancelled order {}, will retry via reconciliation: {}',
+                // 退款失败：订单仍为 PAID，下一轮 Job 会再次扫描。
+                // 不发 cancelled 事件，避免下游误以为退款已完成。
+                log.error('ship-timeout: refund failed for order {}, will retry next round: {}',
                         o.orderNo, e.message)
                 metrics.reconciliation('SHIP_TIMEOUT_REFUND_FAIL')
             }
-            outbox.append('ORDER', o.id, new OrderCancelled(o.tenantId, o.orderNo, o.customerId, 'SHIP_TIMEOUT'))
-            cancelled++
         }
         if (cancelled > 0) log.warn('ship-timeout cancelled {} orders', cancelled)
         cancelled

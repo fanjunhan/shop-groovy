@@ -51,16 +51,27 @@ class ProductSkuService {
         Product spu = productRepo.findByTenantIdAndId(tenantId, productId).orElseThrow {
             new ApiException.NotFound("商品 $productId 不存在", 'PRODUCT_NOT_FOUND')
         }
-        // 检查 skuCode 唯一
+        // 检查 skuCode 唯一（快速路径，避免每次都撞数据库唯一约束）
         def existing = skuRepo.findActiveBySkuCode(tenantId, skuCode)
         if (existing.present) {
             throw new ApiException.Conflict("SKU 编码 $skuCode 已存在", 'SKU_CODE_DUPLICATE')
         }
         long price = priceCents != null ? priceCents : spu.priceCents
-        ProductSku sku = skuRepo.save(new ProductSku(
-                tenantId, productId, skuCode, skuName, price))
+        // 一次 save 完成所有字段（避免先 save 再 update 的两次写入）
+        ProductSku sku = new ProductSku(tenantId, productId, skuCode, skuName, price)
         sku.attributes = attributes
-        skuRepo.update(sku)
+        try {
+            sku = skuRepo.save(sku)
+        } catch (Exception e) {
+            // 并发竞态：两个请求同时通过 findActiveBySkuCode 检查，撞数据库唯一约束
+            // H2/PG 都会在消息中包含 unique/duplicate/violation 等关键词
+            String msg = e.message ?: ''
+            if (msg.toLowerCase().contains('duplicate') || msg.toLowerCase().contains('unique')
+                    || msg.toLowerCase().contains('violation') || msg.toLowerCase().contains('constraint')) {
+                throw new ApiException.Conflict("SKU 编码 $skuCode 已存在", 'SKU_CODE_DUPLICATE')
+            }
+            throw e
+        }
         log.info('sku created tenant={} productId={} skuCode={} price={}', tenantId, productId, skuCode, price)
         sku
     }
