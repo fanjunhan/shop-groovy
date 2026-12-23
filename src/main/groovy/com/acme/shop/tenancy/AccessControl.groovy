@@ -70,6 +70,18 @@ class AccessControl {
                 'ADMIN', 'AUDITOR')
     }
 
+    /** 财务操作（退款审批/对账）：ADMIN / FINANCE。 */
+    void requireFinance() {
+        requireAnyRole('FINANCE_FORBIDDEN', '该操作需要 ADMIN 或 FINANCE 角色',
+                'ADMIN', 'FINANCE')
+    }
+
+    /** 运营操作（发货/退货审批/库存调整）：ADMIN / OPERATOR。 */
+    void requireOperator() {
+        requireAnyRole('OPERATOR_FORBIDDEN', '该操作需要 ADMIN 或 OPERATOR 角色',
+                'ADMIN', 'OPERATOR')
+    }
+
     /**
      * 解析本次请求实际使用的 customerId。
      * 普通用户传入的 customerId 必须等于自己的 user_id，否则 403；ADMIN 可指定任意 customerId。

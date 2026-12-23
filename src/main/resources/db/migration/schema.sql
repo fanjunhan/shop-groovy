@@ -433,3 +433,33 @@ CREATE INDEX IF NOT EXISTS idx_setting_tenant ON tenant_setting(tenant_id);
 ALTER TABLE order_return ADD COLUMN IF NOT EXISTS refund_amount_cents BIGINT;
 ALTER TABLE order_return ADD COLUMN IF NOT EXISTS order_amount_cents BIGINT;
 CREATE INDEX IF NOT EXISTS idx_return_refund_amount ON order_return(tenant_id, refund_amount_cents);
+
+-- ============================================================
+-- v4.12 新增：RBAC 角色扩展 + 商品 SKU 多规格
+-- ============================================================
+
+ALTER TABLE tenant_user ALTER COLUMN role SET DEFAULT 'CUSTOMER';
+
+CREATE TABLE IF NOT EXISTS product_sku (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    product_id BIGINT NOT NULL,
+    sku_code VARCHAR(64) NOT NULL,
+    sku_name VARCHAR(200) NOT NULL,
+    price_cents BIGINT NOT NULL,
+    currency VARCHAR(8) NOT NULL DEFAULT 'CNY',
+    attributes CLOB,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    version BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    UNIQUE (tenant_id, sku_code)
+);
+CREATE INDEX IF NOT EXISTS idx_sku_product ON product_sku(tenant_id, product_id);
+CREATE INDEX IF NOT EXISTS idx_sku_code ON product_sku(tenant_id, sku_code);
+
+ALTER TABLE inventory_item ADD COLUMN IF NOT EXISTS sku_id BIGINT;
+CREATE INDEX IF NOT EXISTS idx_inventory_sku ON inventory_item(tenant_id, sku_id);
+
+ALTER TABLE order_item ADD COLUMN IF NOT EXISTS sku_id BIGINT;
+ALTER TABLE order_item ADD COLUMN IF NOT EXISTS sku_code VARCHAR(64);
+ALTER TABLE order_item ADD COLUMN IF NOT EXISTS sku_name VARCHAR(200);
