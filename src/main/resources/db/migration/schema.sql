@@ -463,3 +463,64 @@ CREATE INDEX IF NOT EXISTS idx_inventory_sku ON inventory_item(tenant_id, sku_id
 ALTER TABLE order_item ADD COLUMN IF NOT EXISTS sku_id BIGINT;
 ALTER TABLE order_item ADD COLUMN IF NOT EXISTS sku_code VARCHAR(64);
 ALTER TABLE order_item ADD COLUMN IF NOT EXISTS sku_name VARCHAR(200);
+
+-- ============================================================
+-- v4.13 新增：发票 + 优惠券 + 租户配额
+-- ============================================================
+CREATE TABLE IF NOT EXISTS invoice (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    order_no VARCHAR(64) NOT NULL,
+    invoice_no VARCHAR(64) NOT NULL,
+    title VARCHAR(200) NOT NULL,
+    tax_no VARCHAR(32),
+    amount_cents BIGINT NOT NULL,
+    currency VARCHAR(8) NOT NULL DEFAULT 'CNY',
+    status VARCHAR(20) NOT NULL DEFAULT 'ISSUED',
+    issued_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    UNIQUE (tenant_id, invoice_no)
+);
+CREATE INDEX IF NOT EXISTS idx_invoice_order ON invoice(tenant_id, order_no);
+
+CREATE TABLE IF NOT EXISTS coupon (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    code VARCHAR(64) NOT NULL,
+    name VARCHAR(200) NOT NULL,
+    type VARCHAR(20) NOT NULL,
+    value_cents BIGINT,
+    percent INTEGER,
+    min_order_cents BIGINT NOT NULL DEFAULT 0,
+    max_discount_cents BIGINT,
+    valid_from TIMESTAMP WITH TIME ZONE NOT NULL,
+    valid_to TIMESTAMP WITH TIME ZONE NOT NULL,
+    total_count BIGINT NOT NULL DEFAULT 100,
+    used_count BIGINT NOT NULL DEFAULT 0,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    UNIQUE (tenant_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS customer_coupon (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    customer_id VARCHAR(64) NOT NULL,
+    coupon_id BIGINT NOT NULL,
+    order_no VARCHAR(64),
+    status VARCHAR(20) NOT NULL DEFAULT 'UNUSED',
+    claimed_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    used_at TIMESTAMP WITH TIME ZONE,
+    UNIQUE (tenant_id, customer_id, coupon_id)
+);
+CREATE INDEX IF NOT EXISTS idx_customer_coupon_customer ON customer_coupon(tenant_id, customer_id, status);
+
+CREATE TABLE IF NOT EXISTS tenant_quota (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    quota_key VARCHAR(64) NOT NULL,
+    quota_value BIGINT NOT NULL,
+    window_seconds INTEGER NOT NULL DEFAULT 86400,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    UNIQUE (tenant_id, quota_key)
+);
