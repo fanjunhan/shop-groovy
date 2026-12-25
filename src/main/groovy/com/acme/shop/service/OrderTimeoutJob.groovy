@@ -27,10 +27,12 @@ import java.time.Instant
  * </ol>
  *
  * <h3>安全性</h3>
- * 两处条件 UPDATE 保证多实例并发不重复：
+ * 多实例并发安全策略：
  * <ul>
- *   <li>{@code transition(PENDING_STOCK → EXPIRED / CANCELLED)} 返回 0 → 别人已处理，跳过；</li>
- *   <li>{@code transition(PAID → CANCELLED)} 同理，抢到才能进入退款逻辑。</li>
+ *   <li>支付超时：单笔经 {@link OrderService#expirePendingOrder} 在同一事务内完成
+ *       {@code transition(PENDING_STOCK → EXPIRED)} + 释放库存 + outbox，失败整体回滚下轮重试；</li>
+ *   <li>发货超时：先调 {@link RefundService#refund}（内部条件迁移推进 REFUNDED），成功后写事件；
+ *       退款失败的订单保持 PAID，下一轮扫描自动重试。</li>
  * </ul>
  *
  * <h3>配置</h3>
@@ -81,7 +83,9 @@ class OrderTimeoutJob {
         this.paymentTimeoutEnabled = Boolean.TRUE.equals(paymentEnabled)
         this.paymentBatchSize = Math.max(1, paymentBatch ?: 200)
         this.shipTimeoutEnabled = Boolean.TRUE.equals(shipEnabled)
-        this.shipTimeoutSeconds = Math.max(60L, OrderAutoCompleteJob.parseSeconds(shipTimeout))
+        // parseSeconds 是 (String, long) 两参数签名：shipTimeout 在某些环境下 @Property defaultValue 不生效会是 null，
+        // 必须传 fallback（7d），否则 MissingMethodException 让整个 bean 实例化失败
+        this.shipTimeoutSeconds = Math.max(60L, OrderAutoCompleteJob.parseSeconds(shipTimeout, 7L * 24 * 3600))
         this.shipBatchSize = Math.max(1, shipBatch ?: 50)
         this.dryRun = Boolean.TRUE.equals(dryRun)
     }
@@ -110,17 +114,21 @@ class OrderTimeoutJob {
                 metrics.reconciliation('PAY_TIMEOUT_DRY')
                 continue
             }
-            int moved = orders.transition(o.tenantId, o.id,
-                    Order.Status.PENDING_STOCK, Order.Status.EXPIRED, 'PAYMENT_TIMEOUT')
-            if (moved != 1) {
-                metrics.reconciliation('PAY_TIMEOUT_SKIP')
-                continue
+            try {
+                // 必须经由外部 bean orderService 调用（避免 this 自调用绕过 Micronaut 事务代理）
+                boolean done = orderService.expirePendingOrder(o.tenantId, o.id, o.orderNo, o.customerId, o.totalCents)
+                if (!done) {
+                    metrics.reconciliation('PAY_TIMEOUT_SKIP')
+                    continue
+                }
+                expired++
+                metrics.reconciliation('PAY_TIMEOUT_EXPIRED')
+                log.info('order {} expired by payment-timeout', o.orderNo)
+            } catch (Exception e) {
+                // 事务已回滚：订单仍是 PENDING_STOCK、库存未动，下一轮自动重试；不中断本批其它订单
+                log.error('payment-timeout failed for order {} (rolled back, will retry): {}', o.orderNo, e.message, e)
+                metrics.reconciliation('PAY_TIMEOUT_FAIL')
             }
-            int n = orderService.releaseByOrder(o.tenantId, o.id, 'payment-timeout')
-            outbox.append('ORDER', o.id, new OrderExpired(o.tenantId, o.orderNo, o.customerId, o.totalCents))
-            expired++
-            metrics.reconciliation('PAY_TIMEOUT_EXPIRED')
-            log.info('order {} expired by payment-timeout, released {} reservation(s)', o.orderNo, n)
         }
         if (expired > 0) log.warn('payment-timeout expired {} orders', expired)
         expired
@@ -150,18 +158,26 @@ class OrderTimeoutJob {
             // 退款失败时订单仍为 PAID，下一轮 Job 会再次扫描重试。
             try {
                 refundService.refund(o.tenantId, o.orderNo, 'SHIP_TIMEOUT_AUTO')
-                metrics.reconciliation('SHIP_TIMEOUT_REFUNDED')
-                // 退款成功后才发 cancelled 事件（下游据此判断取消+退款已完成）
-                outbox.append('ORDER', o.id, new OrderCancelled(o.tenantId, o.orderNo, o.customerId, 'SHIP_TIMEOUT'))
-                cancelled++
-                log.info('order {} cancelled by ship-timeout, refund succeeded', o.orderNo)
             } catch (Exception e) {
                 // 退款失败：订单仍为 PAID，下一轮 Job 会再次扫描。
-                // 不发 cancelled 事件，避免下游误以为退款已完成。
                 log.error('ship-timeout: refund failed for order {}, will retry next round: {}',
                         o.orderNo, e.message)
                 metrics.reconciliation('SHIP_TIMEOUT_REFUND_FAIL')
+                continue
             }
+            metrics.reconciliation('SHIP_TIMEOUT_REFUNDED')
+            try {
+                // 退款成功后才发 cancelled 事件（下游据此判断取消+退款已完成）
+                outbox.append('ORDER', o.id, new OrderCancelled(o.tenantId, o.orderNo, o.customerId, 'SHIP_TIMEOUT'))
+            } catch (Exception e) {
+                // 退款已成功，此处失败绝不能再误报「退款失败」诱导人工重复退款
+                log.error('ship-timeout: refund SUCCEEDED but OrderCancelled outbox append failed for {}: {}',
+                        o.orderNo, e.message, e)
+                metrics.reconciliation('SHIP_TIMEOUT_EVENT_FAIL')
+                continue
+            }
+            cancelled++
+            log.info('order {} cancelled by ship-timeout, refund succeeded', o.orderNo)
         }
         if (cancelled > 0) log.warn('ship-timeout cancelled {} orders', cancelled)
         cancelled
