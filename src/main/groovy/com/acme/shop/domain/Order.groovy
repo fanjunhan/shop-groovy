@@ -105,6 +105,10 @@ class Order {
     Instant fulfilledAt
 
     /** 用户确认收货时间（v4.4） */
+    @MappedProperty('paid_at')
+    @Nullable
+    Instant paidAt
+
     @MappedProperty('received_at')
     @Nullable
     Instant receivedAt

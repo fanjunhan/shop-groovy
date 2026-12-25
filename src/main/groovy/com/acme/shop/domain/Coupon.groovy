@@ -62,6 +62,10 @@ class Coupon {
     @MappedProperty('total_count')
     long totalCount = 100L
 
+    /** 已发放（已领取）张数，用于发行总量控制；核销数见 usedCount。 */
+    @MappedProperty('claimed_count')
+    long claimedCount = 0L
+
     @MappedProperty('used_count')
     long usedCount = 0L
 

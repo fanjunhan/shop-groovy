@@ -6,6 +6,7 @@ import com.acme.shop.dto.CreateOrderResponse
 import com.acme.shop.error.ApiException
 import com.acme.shop.event.OrderCancelled
 import com.acme.shop.event.OrderCompleted
+import com.acme.shop.event.OrderExpired
 import com.acme.shop.event.OrderFulfilled
 import com.acme.shop.observability.ObservabilitySupport
 import com.acme.shop.repo.CartRepository
@@ -327,6 +328,21 @@ class OrderService {
         }
         if (n > 0) log.warn('released {} reservations orderId={} source={}', n, orderId, source)
         n
+    }
+
+    /**
+     * 支付超时单笔清理（供 OrderTimeoutJob 经代理调用）：
+     * transition + 释放库存 + outbox 同事务。任一步骤失败整体回滚，订单保持 PENDING_STOCK 下轮可重试，
+     * 避免出现「订单已 EXPIRED 但预留库存永久泄漏且无扫描入口」的孤儿状态。
+     */
+    @Transactional(rollbackOn = Throwable)
+    boolean expirePendingOrder(String tenantId, Long orderId, String orderNo, String customerId, long totalCents) {
+        int moved = orders.transition(tenantId, orderId,
+                Order.Status.PENDING_STOCK, Order.Status.EXPIRED, 'PAYMENT_TIMEOUT')
+        if (moved != 1) return false
+        releaseByOrder(tenantId, orderId, 'payment-timeout')
+        outbox.append('ORDER', orderId, new OrderExpired(tenantId, orderNo, customerId, totalCents))
+        true
     }
 
     private void releaseHits(String tenantId, List<Hit> hits, String source) {

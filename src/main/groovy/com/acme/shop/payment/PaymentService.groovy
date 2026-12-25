@@ -192,8 +192,8 @@ class PaymentService {
 
         // 订单条件迁移：若订单已因超时被对账置为 EXPIRED / CANCELLED，这里会拿到 0。
         // 那是「钱收了但单已死」的严重场景，必须走退款而不是硬把订单拉成 PAID。
-        int orderMoved = orders.transition(tenantId, p.orderId,
-                Order.Status.PENDING_STOCK, Order.Status.PAID, null)
+        int orderMoved = orders.transitionPaid(tenantId, p.orderId,
+                Order.Status.PENDING_STOCK, Order.Status.PAID, paidAt ?: Instant.now())
         if (orderMoved != 1) {
             def cur = orders.findById(p.orderId).orElse(null)
             log.error('PAID-BUT-ORDER-DEAD payNo={} orderNo={} orderStatus={} → 需退款',

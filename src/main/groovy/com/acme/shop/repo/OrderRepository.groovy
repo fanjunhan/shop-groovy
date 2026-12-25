@@ -24,6 +24,16 @@ interface OrderRepository extends CrudRepository<Order, Long> {
 
     Optional<Order> findByTenantIdAndOrderNo(String tenantId, String orderNo)
 
+    /** 开票等串行化场景：对订单行加排他行锁（须在 @Transactional 内调用）。 */
+    @Query('SELECT * FROM shop_order WHERE tenant_id = :tenantId AND order_no = :orderNo FOR UPDATE')
+    Optional<Order> findForUpdateByOrderNo(String tenantId, String orderNo)
+
+    /** 支付成功迁移：同事务写入支付时间 paid_at，供发货超时按支付后起算窗口。 */
+    @Query('''UPDATE shop_order
+              SET status = :to, version = version + 1, paid_at = :paidAt
+              WHERE id = :id AND tenant_id = :tenantId AND status = :from''')
+    int transitionPaid(String tenantId, Long id, Order.Status from, Order.Status to, Instant paidAt)
+
     Optional<Order> findByTenantIdAndId(String tenantId, Long id)
 
     /** 测试辅助：把订单创建时间推到指定时刻（对账宽限期用） */
@@ -137,11 +147,11 @@ interface OrderRepository extends CrudRepository<Order, Long> {
 
     /**
      * 发货超时扫描（v4.11）：PAID 超过发货窗口未发货。
-     * 商家在 N 天内未将订单从 PAID 推进到 FULFILLED，订单自动取消并触发退款。
+     * 以支付时间 paid_at 起算（存量未回填数据回退 created_at），避免「下单后很晚才支付」被提前判超时。
      */
     @Query('''SELECT * FROM shop_order
-              WHERE status = 'PAID' AND created_at < :deadline
-              ORDER BY created_at, id
+              WHERE status = 'PAID' AND COALESCE(paid_at, created_at) < :deadline
+              ORDER BY COALESCE(paid_at, created_at), id
               LIMIT :limit''')
     List<Order> findStalePaidOrders(Instant deadline, int limit)
 
