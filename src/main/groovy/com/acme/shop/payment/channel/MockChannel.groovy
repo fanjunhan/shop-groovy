@@ -73,6 +73,11 @@ class MockChannel implements PaymentChannel {
             throw new ApiException.BadRequest('回调验签失败', 'CALLBACK_VERIFY_FAILED')
         }
         String outTradeNo = (String) m.outTradeNo
+        if (!outTradeNo) {
+            // 报文缺少关键业务字段：ConcurrentHashMap.get(null) 会直接炸 NPE 漏成 500，
+            // 这里显式拒绝，与其它验签失败一样走 400
+            throw new ApiException.BadRequest('回调缺少 outTradeNo', 'CALLBACK_VERIFY_FAILED')
+        }
         String status = (String) m.status ?: 'SUCCESS'
         String trade = trades.get(outTradeNo)
         // 交易号不属于本次预下单 → 判定伪造，拒绝
@@ -99,6 +104,10 @@ class MockChannel implements PaymentChannel {
             throw new ApiException.BadRequest('退款回调验签失败', 'CALLBACK_VERIFY_FAILED')
         }
         String refundNo = (String) m.refundNo
+        if (!refundNo) {
+            // 同 verifyCallback：refundNo 缺失不能让 ConcurrentHashMap.get(null) 漏成 500
+            throw new ApiException.BadRequest('退款回调缺少 refundNo', 'CALLBACK_VERIFY_FAILED')
+        }
         String status = (String) m.status ?: 'SUCCEEDED'
         String channelRefundNo = (String) m.channelRefundNo
         String payNo = (String) m.payNo
