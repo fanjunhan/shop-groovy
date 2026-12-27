@@ -12,6 +12,8 @@ import io.micronaut.http.HttpResponse
 import io.micronaut.http.annotation.Body
 import io.micronaut.http.annotation.Controller
 import io.micronaut.http.annotation.Post
+import io.micronaut.scheduling.TaskExecutors
+import io.micronaut.scheduling.annotation.ExecuteOn
 import org.slf4j.LoggerFactory
 
 /**
@@ -42,6 +44,9 @@ class AuthController {
      * Response 200: { token, expiresIn, tokenType, user: { userId, username, role } }
      * Response 401: { error: "LOGIN_FAILED", message: "用户名或密码错误" }
      */
+    // BCrypt.checkpw（cost 10 约 60~100ms）与登录写库都是阻塞操作：
+    // 必须卸载到 blocking executor，避免占满 Netty event loop 拖垮所有请求。
+    @ExecuteOn(TaskExecutors.BLOCKING)
     @Post('/login')
     HttpResponse<LoginResponse> login(@Body LoginRequest req) {
         HttpResponse.ok(auth.login(req))

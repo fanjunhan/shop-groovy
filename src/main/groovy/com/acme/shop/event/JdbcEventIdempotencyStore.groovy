@@ -1,6 +1,7 @@
 package com.acme.shop.event
 
 import com.acme.shop.domain.EventConsumeRecord
+import com.acme.shop.error.JdbcErrorClassifier
 import groovy.transform.CompileStatic
 import io.micronaut.context.annotation.Requires
 import io.micronaut.data.connection.annotation.Connectable
@@ -38,14 +39,10 @@ class JdbcEventIdempotencyStore implements EventIdempotencyStore {
                     pk, tenantId, eventId, pk)
             return n == 1
         } catch (SQLException e) {
-            if (isDuplicateKey(e)) return false
+            // 分类器已排除 PG 25P02 aborted 事务：事务已废时必须重抛，不得伪装成「已消费」
+            if (JdbcErrorClassifier.isDuplicateKey(e)) return false
             throw e
         }
-    }
-
-    private static boolean isDuplicateKey(SQLException e) {
-        String state = e.sqlState
-        state == '23505' || state == '23000' || e.message?.toLowerCase()?.contains('unique')
     }
 
     private int update(String sql, Object... params) {

@@ -61,12 +61,13 @@ class AdminOutboxController {
         user ? "${user.username}(${user.userId})" : 'anonymous'
     }
 
-    /** DLQ 列表：只返回本租户的 DEAD 事件。 */
+    /** DLQ 分页列表：只返回本租户的 DEAD 事件。 */
     @Get('/dead')
-    List<DeadEventView> dead(@QueryValue(defaultValue = '100') @Min(1L) Integer limit) {
+    List<DeadEventView> dead(@QueryValue(defaultValue = '100') @Min(1L) Integer limit,
+                             @QueryValue(defaultValue = '0') @Min(0L) Integer offset) {
         access.requireOutboxRead()
         String tenant = tenantContext.require()
-        outbox.findByTenantIdAndStatusOrderByIdDesc(tenant, OutboxEvent.Status.DEAD, Math.min(limit, 500))
+        outbox.findByTenantIdAndStatusPage(tenant, OutboxEvent.Status.DEAD, Math.min(limit, 500), Math.max(0, offset ?: 0))
                 .collect { DeadEventView.of(it) }
     }
 
@@ -121,10 +122,8 @@ class AdminOutboxController {
         access.requireOutboxWrite()
         String tenant = tenantContext.require()
         def dead = outbox.findByTenantIdAndStatusOrderByIdDesc(tenant, OutboxEvent.Status.DEAD, Math.min(limit, 500))
-        int ok = 0
-        for (def e : dead) {
-            ok += outbox.requeue(e.id)
-        }
+        // 单条 SQL 批量重置，避免最多 500 次单行 UPDATE
+        int ok = dead.isEmpty() ? 0 : outbox.requeueAll(tenant, dead.collect { it.id })
         log.warn('[AUDIT] outbox replay-all tenant={} count={}/{} by={}', tenant, ok, dead.size(), operator())
         def actor = userContext.get()
         audit.record(tenant, actor?.userId, actor?.username, actor?.role, 'OUTBOX_REPLAY_ALL', 'OUTBOX',

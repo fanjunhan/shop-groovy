@@ -14,7 +14,7 @@ import java.util.concurrent.ThreadLocalRandom
  * 库存扣减：分桶 + 条件更新。
  * 每个商品拆成 N 个桶，下单在桶内随机起点轮询；UPDATE ... WHERE available >= :qty
  * 受影响的单行条件更新等价于 DynamoDB UpdateItem + ConditionExpression。
- * 全部桶都不足 → 409，不产生超卖。
+ * 当单桶都不足但总量足够时，自动跨多桶拆分扣减；全部桶总量不足 → 409，不产生超卖。
  */
 @CompileStatic
 @Singleton
@@ -56,23 +56,57 @@ class InventoryService {
         return available(tenantContext.require(), productId)
     }
 
-    /** 扣减成功返回命中的桶号；失败抛 409。 */
+    /** 单个分桶的扣减切片，供调用方按桶写预留与回滚。 */
+    static final class Slice {
+        final int bucket
+        final int qty
+        Slice(int bucket, int qty) { this.bucket = bucket; this.qty = qty }
+    }
+
+    /** 兼容旧调用方：返回首个命中桶号；业务下单请改用 {@link #reserveBuckets} 以完整记录跨桶切片。 */
     @Timed('inventory.reserve')
     int reserve(String tenantId, Long productId, int qty) {
-        if (qty <= 0) throw new ApiException.BadRequest('数量必须大于 0', 'QTY_INVALID')
-        if (!oversellProtection) return 0
+        reserveBuckets(tenantId, productId, qty).first().bucket
+    }
 
-        int start = ThreadLocalRandom.current().nextInt(buckets)
-        for (int attempt = 0; attempt < Math.min(MAX_BUCKET_RETRIES, buckets); attempt++) {
-            int bucket = (start + attempt) % buckets
-            if (repo.tryReserve(tenantId, productId, bucket, qty) == 1) {
-                log.debug('reserved tenant={} product={} bucket={} qty={}', tenantId, productId, bucket, qty)
-                return bucket
+    /**
+     * 扣减库存并返回全部命中桶的切片；总量不足抛 409。
+     * 先一次读快照评估总量并随机起点轮询；每个桶的条件 UPDATE 以「快照可用量、剩余需求」较小值为准，
+     * 最终裁决仍以 UPDATE 受影响行数为准，并发过期时释放本轮已扣切片并重读快照，绝不超卖。
+     */
+    @Timed('inventory.reserve')
+    List<Slice> reserveBuckets(String tenantId, Long productId, int qty) {
+        if (qty <= 0) throw new ApiException.BadRequest('数量必须大于 0', 'QTY_INVALID')
+        if (!oversellProtection) return [new Slice(0, qty)]
+
+        for (int pass = 0; pass < MAX_BUCKET_RETRIES; pass++) {
+            List<com.acme.shop.domain.InventoryItem> items = repo.findByTenantIdAndProductId(tenantId, productId)
+            if (items.isEmpty()) {
+                throw new ApiException.Conflict("商品 ${productId} 库存不足", 'INSUFFICIENT_STOCK')
             }
-        }
-        // 兜底：从 0 号桶顺序再扫一遍，覆盖前面随机起点都撞空的情况
-        for (int bucket = 0; bucket < buckets; bucket++) {
-            if (repo.tryReserve(tenantId, productId, bucket, qty) == 1) return bucket
+            long total = 0L
+            for (def it : items) total += it.available
+            if (total < qty) {
+                throw new ApiException.Conflict("商品 ${productId} 库存不足", 'INSUFFICIENT_STOCK')
+            }
+
+            int remaining = qty
+            List<Slice> slices = [] as List<Slice>
+            int start = ThreadLocalRandom.current().nextInt(items.size())
+            for (int i = 0; i < items.size() && remaining > 0; i++) {
+                def it = items[(start + i) % items.size()]
+                if (it.available <= 0) continue
+                int take = Math.min(it.available, remaining)
+                if (repo.tryReserve(tenantId, productId, it.bucket, take) == 1) {
+                    slices << new Slice(it.bucket, take)
+                    remaining -= take
+                    log.debug('reserved tenant={} product={} bucket={} qty={} pass={}',
+                            tenantId, productId, it.bucket, take, pass)
+                }
+            }
+            if (remaining == 0) return slices
+            // 部分桶被并发抢先：回补本轮已扣切片，下一轮重新读快照再判
+            for (def s : slices) repo.release(tenantId, productId, s.bucket, s.qty)
         }
         throw new ApiException.Conflict("商品 ${productId} 库存不足", 'INSUFFICIENT_STOCK')
     }

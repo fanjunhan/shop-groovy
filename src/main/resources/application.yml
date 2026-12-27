@@ -88,6 +88,8 @@ shop:
     rate-limit:
       login-max-attempts: ${AUTH_LOGIN_MAX_ATTEMPTS:5}
       login-window-seconds: ${AUTH_LOGIN_WINDOW_SECONDS:60}
+      # Redis 全局限流降级到进程内后的冷却探针间隔（毫秒）；恢复前回放本地失败计数
+      redis-recovery-cooldown-ms: ${AUTH_REDIS_RECOVERY_COOLDOWN_MS:30000}
 
   order:
     # 下单后超过该时长未支付 → 订单 EXPIRED + 库存释放

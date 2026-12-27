@@ -12,6 +12,7 @@ import jakarta.transaction.Transactional
 import org.slf4j.LoggerFactory
 
 import java.time.Instant
+import java.util.Locale
 
 /**
  * 发票服务（v4.13 P1-6）。
@@ -74,8 +75,8 @@ class InvoiceService {
         invoiceRepo.findIssuedByOrderNo(tenantId, orderNo)
     }
 
-    /** 随机票号：多实例/重启/同毫秒并发均不会撞 UNIQUE(tenant_id, invoice_no)。 */
+    /** 随机票号：多实例/重启/同毫秒并发均不会撞 UNIQUE(tenant_id, invoice_no)；全大写 ASCII 与其他单号一致。 */
     private String generateInvoiceNo() {
-        'INV' + UUID.randomUUID().toString().replace('-', '').take(24)
+        ('INV' + UUID.randomUUID().toString().replace('-', '').take(24)).toUpperCase(Locale.ROOT)
     }
 }

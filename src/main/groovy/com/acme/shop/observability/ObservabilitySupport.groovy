@@ -135,19 +135,12 @@ class ObservabilitySupport {
         s.length() > 64 ? s.substring(0, 64) : s
     }
 
-    /** 极简 JSON 序列化，避免为一条日志引入额外依赖；失败降级为单行文本。 */
+    /** Groovy 标准库 JSON 序列化：正确转义引号/控制字符并输出嵌套 EMF 结构；失败降级为单行文本。 */
     private static String writeJson(Map doc) {
         try {
-            def sb = new StringBuilder(256)
-            sb.append('{')
-            doc.eachWithIndex { k, v, i ->
-                if (i > 0) sb.append(',')
-                sb.append('"').append(k).append('":"').append(String.valueOf(v)).append('"')
-            }
-            sb.append('}')
-            sb.toString()
+            groovy.json.JsonOutput.toJson(doc)
         } catch (Exception ignored) {
-            "{\"fallback\":\"${doc.get('tenantId')}\"}"
+            groovy.json.JsonOutput.toJson([fallback: String.valueOf(doc.get('tenantId'))])
         }
     }
 }

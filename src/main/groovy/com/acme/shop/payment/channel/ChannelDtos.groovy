@@ -103,6 +103,8 @@ class RefundCallbackResult {
     String payNo                // 原支付单号（outTradeNo）
     String channelRefundNo      // 渠道侧退款单号
     String status               // SUCCEEDED | FAILED
+    /** 渠道侧回传退款金额（分）；用于与本地退款单金额比对，防篡改/错账 */
+    Long amountCents
     String message
     Long settledAtEpochMilli    // 渠道侧退款完成时间
     String rawBody              // 渠道原始报文

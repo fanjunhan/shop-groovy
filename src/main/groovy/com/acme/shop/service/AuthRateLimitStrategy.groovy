@@ -19,6 +19,17 @@ interface AuthRateLimitStrategy {
     /** 记录一次登录失败；窗口外的旧失败记录会被清理。 */
     void recordFailure(String key, long nowMillis, long windowMillis)
 
+    /**
+     * 原子版「检查并预记一次尝试」：在同一临界区内判断是否已达上限，未达上限则记入本次尝试。
+     * 登录入口用它在校验密码前抢占配额，消除「并发请求都先读到未限流、再一起记录」的 TOCTOU。
+     * @return 0 表示允许本次尝试（已预记）；>0 表示需等待的秒数
+     */
+    default long checkAndRecordAttempt(String key, int maxAttempts, long nowMillis, long windowMillis) {
+        long wait = retryAfterSeconds(key, maxAttempts, nowMillis, windowMillis)
+        if (wait == 0L) recordFailure(key, nowMillis, windowMillis)
+        wait
+    }
+
     /** 登录成功后清零该 key 的失败记录。 */
     void reset(String key)
 

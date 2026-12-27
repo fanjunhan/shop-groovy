@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory
 import org.slf4j.MDC
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -57,6 +58,11 @@ class TenantFilter implements HttpServerFilter {
         '/api/auth/login', '/api/auth/ping', '/api/auth/refresh'
     ] as Set
 
+    /** 渠道异步回调前缀：匿名可达，靠各自验签 + 单号反查租户后注入 TenantContext。 */
+    private static final Set<String> CALLBACK_PREFIXES = [
+        '/api/payments/notify/', '/api/refunds/notify/'
+    ] as Set
+
     /** 允许进入 /admin/** 的角色；具体端点读写下放给控制器/服务校验（RBAC）。 */
     private static final Set<String> ADMIN_AREA_ROLES = ['ADMIN', 'OPERATOR', 'AUDITOR'] as Set
 
@@ -84,10 +90,11 @@ class TenantFilter implements HttpServerFilter {
     @Override
     Publisher<MutableHttpResponse<?>> doFilter(HttpRequest<?> request, ServerFilterChain chain) {
 
-        // ---- 1. 跳过登录/探针与支付渠道回调 ----
+        // ---- 1. 跳过登录/探针与支付/退款渠道回调 ----
         String path = request.path
         boolean publicAuthPath = PUBLIC_PREFIXES.any { path == it || path.startsWith("${it}/") }
-        if (publicAuthPath || path.startsWith('/api/payments/notify/')) {
+        boolean callbackPath = CALLBACK_PREFIXES.any { path.startsWith(it) }
+        if (publicAuthPath || callbackPath) {
             return chain.proceed(request)
         }
 
@@ -189,26 +196,41 @@ class TenantFilter implements HttpServerFilter {
 
         // ---- 6. 注入上下文 + MDC ----
         String traceId = request.headers.get(TRACE) ?: UUID.randomUUID().toString()
-        MDC.put('traceId', traceId)
-        tenantContext.set(tenant)
-        if (userId) userContext.set(userId, username ?: '', role ?: 'CUSTOMER')
-
+        // 顺序很关键：MdcPropagation 先入、Tenant/User 后入，
+        // 恢复时逆序执行（Tenant.clear 移除 MDC.tenant 后，再由 MdcPropagation 还原线程原 MDC 快照）。
         def ctx = PropagatedContext.getOrEmpty()
+            .plus(new MdcPropagation(traceId))
             .plus(new TenantPropagation(tenantContext, tenant))
         if (userId) ctx = ctx.plus(new UserPropagation(userContext, userId, username, role))
 
-        Publisher<MutableHttpResponse<?>> upstream = chain.proceed(request)
-        return Flux.from(ReactivePropagation.propagate(ctx, upstream))
-                .map { MutableHttpResponse<?> resp ->
-                    resp.header('X-Trace-Id', traceId)
-                        .header(HEADER_TENANT, tenant)
-                }
-                .doFinally {
-                    tenantContext.clear()
-                    userContext.clear()
-                    MDC.clear()
-                    counter.decrementAndGet()
-                }
+        def released = new AtomicBoolean(false)
+        Closure release = {
+            if (released.compareAndSet(false, true)) {
+                // 计数归零时移除条目，避免长期运行时 inflight 随租户数无限增长；
+                // remove(key, value) 仅在仍是同一个计数器实例时删除，不与并发新请求冲突。
+                if (counter.decrementAndGet() == 0) inflight.remove(tenant, counter)
+            }
+        }
+
+        // chain.proceed / Flux 装配若同步抛异常，doFinally 不会触发：必须显式释放计数，
+        // 否则该租户的 inflight 会永久 +1，最终触发 429 TENANT_RATE_LIMITED。
+        try {
+            Publisher<MutableHttpResponse<?>> upstream
+            // ctx.propagate() 在当前线程应用 ThreadLocal/MDC 并在 chain.proceed 返回后精确还原
+            // 进入前快照；避免在 event loop 上残留 traceId/tenant，也不再无条件 MDC.clear() 误伤其它请求。
+            try (PropagatedContext.Scope ignored = ctx.propagate()) {
+                upstream = chain.proceed(request)
+            }
+            return Flux.from(ReactivePropagation.propagate(ctx, upstream))
+                    .map { MutableHttpResponse<?> resp ->
+                        resp.header('X-Trace-Id', traceId)
+                            .header(HEADER_TENANT, tenant)
+                    }
+                    .doFinally { release.call() }
+        } catch (Throwable t) {
+            release.call()
+            throw t
+        }
     }
 
     /**
@@ -225,6 +247,20 @@ class TenantFilter implements HttpServerFilter {
         }
         TenantUser u = users.findByTenantIdAndId(tenant, uid).orElse(null)
         return u != null && u.active && u.tokenVersion == (int) tokenVersion
+    }
+
+    /** 随 Reactor 线程传播 traceId，并在订阅线程还原原 MDC 快照，避免跨线程丢失或误清。 */
+    private static class MdcPropagation implements ThreadPropagatedContextElement<Map<String, String>> {
+        private final String traceId
+        MdcPropagation(String traceId) { this.traceId = traceId }
+        @Override Map<String, String> updateThreadContext() {
+            Map<String, String> prev = MDC.getCopyOfContextMap()
+            MDC.put('traceId', traceId)
+            prev
+        }
+        @Override void restoreThreadContext(Map<String, String> prev) {
+            if (prev != null) MDC.setContextMap(prev) else MDC.clear()
+        }
     }
 
     private static class TenantPropagation implements ThreadPropagatedContextElement<String> {

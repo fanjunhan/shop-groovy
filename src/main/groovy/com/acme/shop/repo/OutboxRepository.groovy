@@ -56,14 +56,29 @@ interface OutboxRepository extends CrudRepository<OutboxEvent, Long> {
               WHERE status = 'CLAIMED' AND claimed_at < :deadline ''')
     int reclaimZombies(Instant deadline)
 
-    /** 人工重放入口用：把 DEAD/SENT 事件重置为可投递。 */
+    /** 人工重放入口用：把 DEAD/SENT 事件重置为可投递。
+     *  next_attempt_at 回拨 1 秒，避免数据库与应用时钟微差导致紧随其后的 drain 扑空。 */
     @Query('''UPDATE outbox_event SET status = 'PENDING', claimed_by = NULL, claimed_at = NULL,
-                                      next_attempt_at = now(), last_error = NULL
+                                      next_attempt_at = now() - INTERVAL '1' SECOND, last_error = NULL
               WHERE id = :id AND status IN ('DEAD', 'SENT') ''')
     int requeue(Long id)
 
+    /** 批量重放：一条 UPDATE 重置多条 DEAD 事件，替代逐行 requeue 的 N 次写。 */
+    @Query('''UPDATE outbox_event SET status = 'PENDING', claimed_by = NULL, claimed_at = NULL,
+                                      next_attempt_at = now() - INTERVAL '1' SECOND, last_error = NULL
+              WHERE tenant_id = :tenantId AND status = 'DEAD' AND id IN (:ids) ''')
+    int requeueAll(String tenantId, List<Long> ids)
+
     /** 按租户隔离查询 DLQ。 */
     List<OutboxEvent> findByTenantIdAndStatusOrderByIdDesc(String tenantId, OutboxEvent.Status status, int limit)
+
+    /** DLQ 分页查询：支持 offset 翻页，不再只取前 100 条。 */
+    @Query('''SELECT * FROM outbox_event
+              WHERE tenant_id = :tenantId AND status = :status
+              ORDER BY id DESC LIMIT :limit OFFSET :offset''')
+    List<OutboxEvent> findByTenantIdAndStatusPage(String tenantId, OutboxEvent.Status status, int limit, int offset)
+
+    long countByTenantIdAndStatus(String tenantId, OutboxEvent.Status status)
 
     Optional<OutboxEvent> findByIdAndTenantId(Long id, String tenantId)
 

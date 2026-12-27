@@ -30,7 +30,7 @@ interface OrderReturnRepository extends CrudRepository<OrderReturn, Long> {
               WHERE tenant_id = :tenantId
                 AND (:customerId IS NULL OR customer_id = :customerId)
                 AND (:status IS NULL OR status = :status)
-                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')
+                AND (:orderNoPattern IS NULL OR order_no LIKE :orderNoPattern ESCAPE '\\')
               ORDER BY id DESC
               LIMIT :limit OFFSET :offset''')
     List<OrderReturn> searchPage(String tenantId, @Nullable String customerId, @Nullable String status,
@@ -40,7 +40,7 @@ interface OrderReturnRepository extends CrudRepository<OrderReturn, Long> {
               WHERE tenant_id = :tenantId
                 AND (:customerId IS NULL OR customer_id = :customerId)
                 AND (:status IS NULL OR status = :status)
-                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')''')
+                AND (:orderNoPattern IS NULL OR order_no LIKE :orderNoPattern ESCAPE '\\')''')
     long countSearch(String tenantId, @Nullable String customerId, @Nullable String status,
                      @Nullable String orderNoPattern)
 

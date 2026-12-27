@@ -41,6 +41,24 @@ class AuthRateLimiter implements AuthRateLimitStrategy {
     }
 
     @Override
+    long checkAndRecordAttempt(String key, int maxAttempts, long nowMillis, long windowMillis) {
+        if (maxAttempts <= 0 || windowMillis <= 0) return 0L
+        if (failures.size() >= MAX_TRACKED_KEYS && !failures.containsKey(key)) return 0L
+        ConcurrentLinkedDeque<Long> q = failures.computeIfAbsent(key) { new ConcurrentLinkedDeque<Long>() }
+        synchronized (q) {
+            prune(q, nowMillis - windowMillis)
+            if (q.size() >= maxAttempts) {
+                Long oldest = q.peekFirst()
+                if (oldest == null) return 0L
+                long waitMs = oldest + windowMillis - nowMillis
+                return Math.max(1L, (waitMs + 999L) / 1000L)
+            }
+            q.addLast(nowMillis)
+            return 0L
+        }
+    }
+
+    @Override
     void recordFailure(String key, long nowMillis, long windowMillis) {
         if (windowMillis <= 0) return
         if (failures.size() >= MAX_TRACKED_KEYS && !failures.containsKey(key)) {
@@ -68,6 +86,23 @@ class AuthRateLimiter implements AuthRateLimitStrategy {
             q.size()
         }
     }
+
+    /** 窗口内未过期的失败时间戳快照，供 Redis 降级恢复时回放到全局限流器。 */
+    Map<String, List<Long>> activeFailures(long nowMillis, long windowMillis) {
+        if (windowMillis <= 0) return Collections.emptyMap()
+        long cutoff = nowMillis - windowMillis
+        Map<String, List<Long>> snapshot = new LinkedHashMap<>()
+        failures.each { String key, ConcurrentLinkedDeque<Long> q ->
+            synchronized (q) {
+                List<Long> timestamps = q.findAll { Long ts -> ts > cutoff } as List<Long>
+                if (!timestamps.isEmpty()) snapshot.put(key, timestamps)
+            }
+        }
+        snapshot
+    }
+
+    /** 清空本地计数（仅在快照已成功回放至全局限流器后调用）。 */
+    void clear() { failures.clear() }
 
     private static void prune(ConcurrentLinkedDeque<Long> q, long cutoff) {
         while (!q.isEmpty()) {

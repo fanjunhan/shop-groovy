@@ -1,10 +1,8 @@
 package com.acme.shop.service
 
 import com.acme.shop.domain.Order
-import com.acme.shop.event.OrderExpired
 import com.acme.shop.observability.ObservabilitySupport
 import com.acme.shop.repo.OrderRepository
-import com.acme.shop.service.outbox.OutboxAppender
 import groovy.transform.CompileStatic
 import io.micronaut.core.annotation.Nullable
 import io.micronaut.scheduling.annotation.Scheduled
@@ -38,24 +36,21 @@ class OrderReconciliationJob {
 
     private final OrderRepository orders
     private final OrderService orderService
-    private final OutboxAppender outbox
     private final ObservabilitySupport metrics
-    private final int graceMinutes
+    private final int graceSeconds
     private final int batchSize
     private final boolean dryRun
 
     OrderReconciliationJob(OrderRepository orders,
                            OrderService orderService,
-                           OutboxAppender outbox,
                            ObservabilitySupport metrics,
                            @Nullable @io.micronaut.context.annotation.Property(name = 'shop.reconciliation.grace', defaultValue = '5m') String grace,
                            @Nullable @io.micronaut.context.annotation.Property(name = 'shop.reconciliation.batch-size', defaultValue = '200') Integer batch,
                            @Nullable @io.micronaut.context.annotation.Property(name = 'shop.reconciliation.dry-run', defaultValue = 'false') Boolean dryRun) {
         this.orders = orders
         this.orderService = orderService
-        this.outbox = outbox
         this.metrics = metrics
-        this.graceMinutes = (int) Math.max(1L, OrderService.parseMinutes(grace))
+        this.graceSeconds = (int) Math.max(1L, OrderService.parseSeconds(grace, 300L))
         this.batchSize = Math.max(1, batch ?: 200)
         this.dryRun = Boolean.TRUE.equals(dryRun)
     }
@@ -65,36 +60,33 @@ class OrderReconciliationJob {
     void run() { reconcile() }
 
     int reconcile() {
-        def deadline = Instant.now().minusSeconds(graceMinutes * 60L)
+        def deadline = Instant.now().minusSeconds(graceSeconds)
         def stale = orders.findStalePendingOrders(deadline, batchSize)
         if (stale.isEmpty()) return 0
 
         log.warn('reconciliation: {} stale PENDING_STOCK orders (deadline={}, dryRun={})',
                 stale.size(), deadline, dryRun)
 
-        int expired = 0, released = 0
+        int expired = 0
         for (Order o : stale) {
             if (dryRun) {
                 log.warn('[dry-run] would expire order {} tenant={} createdAt={}', o.orderNo, o.tenantId, o.createdAt)
                 metrics.reconciliation('SKIPPED')
                 continue
             }
-            // 条件迁移：抢不到说明正常流程或对账已处理
-            int moved = orders.transition(o.tenantId, o.id,
-                    Order.Status.PENDING_STOCK, Order.Status.EXPIRED, 'RECONCILIATION_TIMEOUT')
-            if (moved != 1) {
+            // 复用 OrderService 的事务方法：条件迁移 + 释放库存 + 事件同事务，
+            // 任一步失败整体回滚，不会出现「状态已 EXPIRED 但库存永久泄漏」。
+            boolean done = orderService.expirePendingOrder(o.tenantId, o.id, o.orderNo, o.customerId,
+                    o.totalCents, 'RECONCILIATION_TIMEOUT')
+            if (!done) {
                 metrics.reconciliation('SKIPPED')
                 continue
             }
-            // 恢复租户上下文，保证 release 与事件都带正确 tenant
-            int n = orderService.releaseByOrder(o.tenantId, o.id, 'reconciliation')
-            released += n
-            outbox.append('ORDER', o.id, new OrderExpired(o.tenantId, o.orderNo, o.customerId, o.totalCents))
             expired++
-            metrics.reconciliation(n > 0 ? 'RELEASED' : 'SKIPPED')
-            log.info('order {} expired by reconciliation, released {} reservation(s)', o.orderNo, n)
+            metrics.reconciliation('RELEASED')
+            log.info('order {} expired by reconciliation', o.orderNo)
         }
-        if (expired > 0) log.warn('reconciliation expired {} orders, released {} reservations', expired, released)
+        if (expired > 0) log.warn('reconciliation expired {} orders', expired)
         expired
     }
 
@@ -107,16 +99,13 @@ class OrderReconciliationJob {
                 log.warn('[dry-run] would cancel legacy CREATED order {}', o.orderNo)
                 continue
             }
-            int moved = orders.transition(o.tenantId, o.id,
-                    Order.Status.CREATED, Order.Status.CANCELLED, 'LEGACY_EXPIRED')
-            if (moved == 1) {
-                orderService.releaseByOrder(o.tenantId, o.id, 'legacy-reconciliation')
+            if (orderService.expireLegacyCreatedOrder(o.tenantId, o.id)) {
                 log.warn('legacy order {} cancelled by reconciliation', o.orderNo)
             }
         }
         legacy.size()
     }
 
-    int graceMinutes() { graceMinutes }
+    int graceMinutes() { (int) Math.max(1L, Math.floorDiv(graceSeconds, 60L)) }
     boolean isDryRun() { dryRun }
 }

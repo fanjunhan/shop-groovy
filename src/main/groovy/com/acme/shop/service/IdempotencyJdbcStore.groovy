@@ -1,5 +1,6 @@
 package com.acme.shop.service
 
+import com.acme.shop.error.JdbcErrorClassifier
 import com.acme.shop.service.IdempotencyService.IdemRecord
 import com.acme.shop.service.IdempotencyService.Store
 import groovy.transform.CompileStatic
@@ -50,7 +51,8 @@ class IdempotencyJdbcStore implements Store {
                     pk, requestHash, owner, leaseUntil, expiresAt, pk)
             return n == 1
         } catch (SQLException e) {
-            if (isDuplicateKey(e)) {
+            // 分类器已排除 PG 25P02 aborted 事务：事务已废时必须重抛，不得伪装成「未抢到」
+            if (JdbcErrorClassifier.isDuplicateKey(e)) {
                 return false
             }
             throw e
@@ -62,7 +64,7 @@ class IdempotencyJdbcStore implements Store {
         int n = update('''UPDATE idempotency_record
                           SET owner_token = ?, lease_until = ?, status = 'IN_PROGRESS',
                               response_json = NULL, response_status = NULL
-                          WHERE pk = ? AND owner_token = ?''',
+                          WHERE pk = ? AND owner_token = ? AND status <> 'COMPLETED' ''',
                 newOwner, leaseUntil, pk, oldOwner)
         n == 1
     }
@@ -88,10 +90,12 @@ class IdempotencyJdbcStore implements Store {
 
     @Override
     boolean completeIfOwner(String pk, String owner, String status, String responseJson, Integer responseStatus) {
+        // 仅允许 IN_PROGRESS → COMPLETED/FAILED 的一次性终态迁移，
+        // 防止晚到的 fail() 把已 COMPLETED 的记录改回 FAILED 并抹掉回放响应
         int n = update('''UPDATE idempotency_record
                           SET status = ?, response_json = ?, response_status = ?,
                               lease_until = 0
-                          WHERE pk = ? AND owner_token = ?''',
+                          WHERE pk = ? AND owner_token = ? AND status = 'IN_PROGRESS' ''',
                 status, responseJson, responseStatus, pk, owner)
         n == 1
     }
@@ -123,11 +127,6 @@ class IdempotencyJdbcStore implements Store {
                        VALUES (?, 'IN_PROGRESS', ?, ?, ?, CURRENT_TIMESTAMP, ?)''',
                     pk, hash, owner, leaseUntil, leaseUntil + 3600)
         }
-    }
-
-    private static boolean isDuplicateKey(SQLException e) {
-        String state = e.sqlState
-        state == '23505' || state == '23000' || e.message?.toLowerCase()?.contains('unique')
     }
 
     private int update(String sql, Object... params) {

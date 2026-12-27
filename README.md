@@ -769,7 +769,7 @@ $env:TEST_PG_PASSWORD = 'your-password'
 ## 当前已知边界
 
 - 购物车/订单路径中的 `customerId` 已强制等于当前 JWT `user_id`（ADMIN 例外）；演示种子用户 `customer` 的 JWT `user_id` 为 `2`，调用时路径需使用 `2` 或改用 ADMIN 联调。
-- 订单/支付单/退款单列表均支持状态、创建时间窗、单号模糊搜索（单号条件长度上限 64）及组合筛选，支付单额外支持渠道筛选；退款单提供 `GET /api/refunds` 与详情接口。单号模糊搜索使用 `%...%` 包含匹配，无法命中普通 B-Tree 索引，大表场景后续可评估 PostgreSQL trigram 索引或改为前缀搜索。
+- 订单/支付单/退款单/退货单号现在统一生成全大写 ASCII（前缀 + 秒级时间戳 + 大写十六进制随机），单号模糊搜索会把输入统一转大写并转义 LIKE 通配符，SQL 直接 `col LIKE :pattern` 不走 `LOWER(col)`，以利用 `(tenant_id, order_no)` 等索引（V16 性能索引）；但 `%...%` 包含匹配仍无法走普通 B-Tree 索引，大表场景后续可评估 PostgreSQL trigram 索引或改为前缀搜索。升级前历史单号若含小写十六进制，需要按原样精确查询或一次性数据归一化后才能被新的模糊搜索命中。
 - 认证已支持 refresh token 轮换、复用检测与登出/禁用即时失效；TenantFilter 会对每个已认证请求查询一次 `tenant_user` 校验 `token_version` 与 `active`（按主键 + tenant，后续高并发可加本地/Redis 缓存），该查询遇到数据库异常时返回 503 `AUTH_BACKEND_UNAVAILABLE`（不再伪装成 401），refresh token 表暂未做过期自动清理（可定时清理 `expires_at < now` 的历史行）。
 - 支付回调已按 `payNo` 反查唯一租户；若历史数据出现跨租户同号，回调会被拒绝（`PAYMENT_TENANT_AMBIGUOUS`），需人工排查。
 - 本地 JDBC 购物车按“租户 + 客户 + 商品”存储；DynamoDB 购物车的同一商品数量使用原子 ADD，不同商品仍需注意整项覆盖语义。

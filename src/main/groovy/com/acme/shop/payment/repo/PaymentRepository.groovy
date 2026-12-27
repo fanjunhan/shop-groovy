@@ -18,6 +18,8 @@ interface PaymentRepository extends CrudRepository<Payment, Long> {
 
     Optional<Payment> findByTenantIdAndPayNo(String tenantId, String payNo)
 
+    Optional<Payment> findByTenantIdAndId(String tenantId, Long id)
+
     /** 回调租户反查：渠道通知不带租户头，按 payNo 查所有可能租户，调用方需校验唯一性。 */
     @Query('SELECT DISTINCT tenant_id FROM shop_payment WHERE pay_no = :payNo')
     List<String> findTenantIdsByPayNo(String payNo)
@@ -38,8 +40,8 @@ interface PaymentRepository extends CrudRepository<Payment, Long> {
                 AND (:status IS NULL OR status = :status)
                 AND (:channel IS NULL OR channel = :channel)
                 AND created_at >= :fromTime AND created_at < :toTime
-                AND (:payNoPattern IS NULL OR LOWER(pay_no) LIKE :payNoPattern ESCAPE '\\')
-                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')
+                AND (:payNoPattern IS NULL OR pay_no LIKE :payNoPattern ESCAPE '\\')
+                AND (:orderNoPattern IS NULL OR order_no LIKE :orderNoPattern ESCAPE '\\')
               ORDER BY id DESC
               LIMIT :limit OFFSET :offset''')
     List<Payment> searchPage(String tenantId, @Nullable String customerId, @Nullable String status,
@@ -53,8 +55,8 @@ interface PaymentRepository extends CrudRepository<Payment, Long> {
                 AND (:status IS NULL OR status = :status)
                 AND (:channel IS NULL OR channel = :channel)
                 AND created_at >= :fromTime AND created_at < :toTime
-                AND (:payNoPattern IS NULL OR LOWER(pay_no) LIKE :payNoPattern ESCAPE '\\')
-                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')''')
+                AND (:payNoPattern IS NULL OR pay_no LIKE :payNoPattern ESCAPE '\\')
+                AND (:orderNoPattern IS NULL OR order_no LIKE :orderNoPattern ESCAPE '\\')''')
     long countSearch(String tenantId, @Nullable String customerId, @Nullable String status,
                      @Nullable String channel, Instant fromTime, Instant toTime,
                      @Nullable String payNoPattern, @Nullable String orderNoPattern)
@@ -70,6 +72,24 @@ interface PaymentRepository extends CrudRepository<Payment, Long> {
      */
     @Query('UPDATE shop_payment SET channel_trade_no = :channelTradeNo, updated_at = :now WHERE id = :id AND tenant_id = :tenantId AND status = \'PENDING\' AND (channel_trade_no IS NULL OR channel_trade_no = \'\')')
     int bindChannelTradeNo(String tenantId, Long id, @Nullable String channelTradeNo, Instant now)
+
+    /** 预下单原子占位：PENDING 且无渠道交易号时写入唯一占位串，只有一个并发请求能拿到 1。 */
+    @Query('''UPDATE shop_payment SET channel_trade_no = :placeholder, updated_at = :now
+              WHERE id = :id AND tenant_id = :tenantId AND status = 'PENDING'
+                AND (channel_trade_no IS NULL OR channel_trade_no = '')''')
+    int claimCharge(String tenantId, Long id, String placeholder, Instant now)
+
+    /** 占位替换为真实渠道交易号（null 表示渠道未分配交易号，同样释放占位）。 */
+    @Query('''UPDATE shop_payment SET channel_trade_no = :channelTradeNo, updated_at = :now
+              WHERE id = :id AND tenant_id = :tenantId AND status = 'PENDING'
+                AND channel_trade_no = :placeholder''')
+    int finalizeChannelTradeNo(String tenantId, Long id, String placeholder, @Nullable String channelTradeNo, Instant now)
+
+    /** 渠道预下单失败时释放占位，允许后续重试。 */
+    @Query('''UPDATE shop_payment SET channel_trade_no = NULL, updated_at = :now
+              WHERE id = :id AND tenant_id = :tenantId AND status = 'PENDING'
+                AND channel_trade_no = :placeholder''')
+    int releaseChargeClaim(String tenantId, Long id, String placeholder, Instant now)
 
     /** PENDING → PAID。
     /**

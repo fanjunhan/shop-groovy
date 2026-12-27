@@ -55,7 +55,12 @@ final class QueryParams {
         trimmed
     }
 
-    /** 包含匹配模式：空串返回 null；超长抛 400；转义 LIKE 通配符并转小写。 */
+    /**
+     * 单号包含匹配模式：空串返回 null；超长抛 400；转义 LIKE 通配符并转大写。
+     * 系统生成的订单号/支付单号/退款单号/退货单号均为大写 ASCII，
+     * 因此 SQL 侧可直接写 {@code col LIKE :pattern} 而无需 LOWER(col)，
+     * 让 (tenant_id, order_no) 等索引可被前缀或 trigram 扫描利用。
+     */
     @Nullable
     static String likeContains(@Nullable String raw, int maxLength, String tooLongCode, String label) {
         String trimmed = raw?.trim()
@@ -63,7 +68,7 @@ final class QueryParams {
         if (trimmed.length() > maxLength) {
             throw new ApiException.BadRequest("${label}不能超过 ${maxLength} 个字符", tooLongCode)
         }
-        String escaped = trimmed.toLowerCase(Locale.ROOT)
+        String escaped = trimmed.toUpperCase(Locale.ROOT)
                 .replace('\\', '\\\\')
                 .replace('%', '\\%')
                 .replace('_', '\\_')

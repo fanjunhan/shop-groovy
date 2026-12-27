@@ -53,8 +53,8 @@ class PaymentJobs {
         this.paymentService = paymentService
         this.router = router
         this.tenantContext = tenantContext
-        this.backfillDelaySeconds = (int) com.acme.shop.service.OrderService.parseMinutes(delay) * 60
-        this.backfillLookbackSeconds = (int) com.acme.shop.service.OrderService.parseMinutes(lookback) * 60
+        this.backfillDelaySeconds = (int) com.acme.shop.service.OrderService.parseSeconds(delay, 30L)
+        this.backfillLookbackSeconds = (int) com.acme.shop.service.OrderService.parseSeconds(lookback, 600L)
         this.closeEnabled = closeEnabled
         this.dryRun = dryRun
     }
@@ -66,7 +66,8 @@ class PaymentJobs {
         def staleBefore = now.minusSeconds(backfillDelaySeconds)
         def notBefore = now.minusSeconds(backfillLookbackSeconds)
         def rows = payments.findStalePending(staleBefore, BATCH)
-                .findAll { it.channelTradeNo && it.expiresAt && it.expiresAt.isAfter(now) && it.createdAt?.isAfter(notBefore) }
+                .findAll { it.channelTradeNo && !Payment.isChargeClaim(it.channelTradeNo) &&
+                        it.expiresAt && it.expiresAt.isAfter(now) && it.createdAt?.isAfter(notBefore) }
         if (rows.isEmpty()) return
 
         log.info('backfill scanning {} stale payments', rows.size())

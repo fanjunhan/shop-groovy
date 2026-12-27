@@ -27,7 +27,9 @@ class CatalogService {
     @Timed('catalog.list')
     List<ProductView> listActive() {
         String t = tenantContext.require()
-        products.findByTenantIdAndActiveTrueOrderByIdAsc(t).collect { toView(it) }
+        Map<Long, Long> availableByProduct = inventory.sumAvailableByTenant(t)
+                .collectEntries { row -> [((Number) row[0]).longValue(), ((Number) row[1]).longValue()] }
+        products.findByTenantIdAndActiveTrueOrderByIdAsc(t).collect { toView(it, availableByProduct[it.id] ?: 0L) }
     }
 
     @Timed('catalog.get')
@@ -35,7 +37,7 @@ class CatalogService {
         String t = tenantContext.require()
         def p = products.findByTenantIdAndId(t, productId)
             .orElseThrow { new ApiException.NotFound("商品 ${productId} 不存在", 'PRODUCT_NOT_FOUND') }
-        toView(p)
+        toView(p, inventory.sumAvailable(t, p.id))
     }
 
     Product requireActiveProduct(String tenantId, Long productId) {
@@ -60,14 +62,14 @@ class CatalogService {
         products.save(new Product(t, sku, name, priceCents))
     }
 
-    private ProductView toView(Product p) {
+    private static ProductView toView(Product p, long available) {
         def v = new ProductView()
         v.id = p.id
         v.sku = p.sku
         v.name = p.name
         v.priceCents = p.priceCents
         v.currency = p.currency
-        v.available = inventory.sumAvailable(p.tenantId, p.id)
+        v.available = available
         v
     }
 }

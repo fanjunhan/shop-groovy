@@ -41,6 +41,17 @@ class Payment {
     /** 可继续推进的非终态集合，供条件更新 IN 使用。 */
     static final List<Status> ACTIVE = [Status.PENDING]
 
+    /** 预下单原子占位前缀：调渠道前先 CAS 占位，避免并发双调产生孤儿渠道交易。 */
+    static final String CHARGE_CLAIM_PREFIX = 'C:'
+
+    static String newChargeClaim() {
+        CHARGE_CLAIM_PREFIX + UUID.randomUUID().toString().replace('-', '')
+    }
+
+    static boolean isChargeClaim(String tradeNo) {
+        tradeNo != null && tradeNo.startsWith(CHARGE_CLAIM_PREFIX)
+    }
+
     @Id @GeneratedValue(GeneratedValue.Type.AUTO)
     Long id
 

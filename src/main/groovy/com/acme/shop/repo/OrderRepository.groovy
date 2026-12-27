@@ -52,7 +52,7 @@ interface OrderRepository extends CrudRepository<Order, Long> {
      * 订单分页查询（按创建时间、主键倒序，保证分页稳定）。
      *
      * <p>可选过滤：customerId（归属）、status（状态名）、[fromTime, toTime) 创建时间窗、
-     * orderNoPattern（已小写并转义 LIKE 通配符的模糊匹配串）。
+     * orderNoPattern（已转大写并转义 LIKE 通配符的模糊匹配串，与全大写单号直接 LIKE 匹配）。
      * 默认值由 Service 填充（EPOCH / 9999 年），避免数据库对 NULL 时间参数的类型推断差异。
      */
     @Query('''SELECT * FROM shop_order
@@ -61,7 +61,7 @@ interface OrderRepository extends CrudRepository<Order, Long> {
                 AND (:status IS NULL OR status = :status)
                 AND created_at >= :fromTime
                 AND created_at < :toTime
-                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')
+                AND (:orderNoPattern IS NULL OR order_no LIKE :orderNoPattern ESCAPE '\\')
               ORDER BY created_at DESC, id DESC
               LIMIT :limit OFFSET :offset''')
     List<Order> searchPage(String tenantId, @Nullable String customerId, @Nullable String status,
@@ -75,7 +75,7 @@ interface OrderRepository extends CrudRepository<Order, Long> {
                 AND (:status IS NULL OR status = :status)
                 AND created_at >= :fromTime
                 AND created_at < :toTime
-                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')''')
+                AND (:orderNoPattern IS NULL OR order_no LIKE :orderNoPattern ESCAPE '\\')''')
     long countSearch(String tenantId, @Nullable String customerId, @Nullable String status,
                      Instant fromTime, Instant toTime, @Nullable String orderNoPattern)
 
@@ -147,11 +147,12 @@ interface OrderRepository extends CrudRepository<Order, Long> {
 
     /**
      * 发货超时扫描（v4.11）：PAID 超过发货窗口未发货。
-     * 以支付时间 paid_at 起算（存量未回填数据回退 created_at），避免「下单后很晚才支付」被提前判超时。
+     * 以支付时间 paid_at 起算，避免「下单后很晚才支付」被提前判超时；
+     * V15 迁移已回填存量 PAID 行的 paid_at，故可直接走 (status, paid_at, id) 索引，无需 COALESCE。
      */
     @Query('''SELECT * FROM shop_order
-              WHERE status = 'PAID' AND COALESCE(paid_at, created_at) < :deadline
-              ORDER BY COALESCE(paid_at, created_at), id
+              WHERE status = 'PAID' AND paid_at < :deadline
+              ORDER BY paid_at, id
               LIMIT :limit''')
     List<Order> findStalePaidOrders(Instant deadline, int limit)
 
@@ -193,9 +194,20 @@ interface OrderRepository extends CrudRepository<Order, Long> {
                 AND status IN ('FULFILLED', 'COMPLETED')
                 AND carrier IS NOT NULL AND carrier != ''
                 AND tracking_no IS NOT NULL AND tracking_no != ''
-              ORDER BY COALESCE(fulfilled_at, created_at)
+              ORDER BY fulfilled_at, id
               LIMIT :limit''')
     List<Order> findActiveForCarrierSync(String tenantId, int limit)
+
+    /** 承运商物流自动同步的游标分页：按 id 递增，避免固定取前 N 条导致后续订单饥饿。 */
+    @Query('''SELECT * FROM shop_order
+              WHERE tenant_id = :tenantId
+                AND status IN ('FULFILLED', 'COMPLETED')
+                AND carrier IS NOT NULL AND carrier != ''
+                AND tracking_no IS NOT NULL AND tracking_no != ''
+                AND id > :afterId
+              ORDER BY id
+              LIMIT :limit''')
+    List<Order> findActiveForCarrierSyncAfter(String tenantId, long afterId, int limit)
 
     /** 承运商同步：取有活跃物流订单的租户列表。 */
     @Query('''SELECT DISTINCT tenant_id FROM shop_order

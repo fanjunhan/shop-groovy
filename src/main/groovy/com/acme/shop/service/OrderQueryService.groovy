@@ -7,6 +7,7 @@ import com.acme.shop.dto.Page
 import com.acme.shop.error.ApiException
 import com.acme.shop.repo.OrderItemRepository
 import com.acme.shop.repo.OrderRepository
+import com.acme.shop.web.QueryParams
 import groovy.transform.CompileStatic
 import io.micronaut.core.annotation.Nullable
 import jakarta.inject.Singleton
@@ -59,18 +60,9 @@ class OrderQueryService {
         Page.of(rows.collect { OrderSummary.of(it) }, p, s, total)
     }
 
-    /** 订单号包含匹配：小写 + 转义 LIKE 通配符，空串返回 null 表示不过滤。 */
+    /** 订单号包含匹配：统一转大写 + 转义 LIKE 通配符（与 QueryParams 一致，SQL 无需 LOWER()）。 */
     private static String orderNoPattern(@Nullable String raw) {
-        String trimmed = raw?.trim()
-        if (!trimmed) return null
-        if (trimmed.length() > MAX_ORDER_NO_QUERY) {
-            throw new ApiException.BadRequest("订单号搜索条件不能超过 ${MAX_ORDER_NO_QUERY} 个字符", 'ORDER_NO_QUERY_TOO_LONG')
-        }
-        String escaped = trimmed.toLowerCase(Locale.ROOT)
-                .replace('\\', '\\\\')
-                .replace('%', '\\%')
-                .replace('_', '\\_')
-        "%${escaped}%"
+        QueryParams.likeContains(raw, MAX_ORDER_NO_QUERY, 'ORDER_NO_QUERY_TOO_LONG', '订单号搜索条件')
     }
 
     OrderDetail detail(String tenantId, String orderNo) {

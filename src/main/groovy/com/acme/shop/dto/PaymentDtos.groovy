@@ -37,7 +37,8 @@ class PaymentView {
 
     static PaymentView of(Payment p) {
         new PaymentView(payNo: p.payNo, orderNo: p.orderNo, channel: p.channel, status: p.status?.name(),
-                amountCents: p.payAmountCents, currency: p.currency, channelTradeNo: p.channelTradeNo,
+                amountCents: p.payAmountCents, currency: p.currency,
+                channelTradeNo: Payment.isChargeClaim(p.channelTradeNo) ? null : p.channelTradeNo,
                 failureCode: p.failureCode, failureMessage: p.failureMessage,
                 expiresAtEpochMilli: p.expiresAt?.toEpochMilli(),
                 paidAtEpochMilli: p.paidAt?.toEpochMilli())

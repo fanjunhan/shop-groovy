@@ -79,13 +79,16 @@ class OutboxRelay {
         this.ownerId = "${System.getenv('HOSTNAME') ?: 'local'}#${Long.toHexString(System.identityHashCode(this))}"
     }
 
+    /** 单批最大 EventBridge putEvents 条目数（AWS 单次上限 10）。 */
+    private static final int PUT_EVENTS_CHUNK = 10
+
     /** 主循环。fixedDelay 而非 fixedRate：慢一轮不会堆叠触发。 */
     @Timed('outbox.relay.tick')
     @Scheduled(fixedDelay = '${shop.outbox.poll-interval:1s}', initialDelay = '5s')
     int tick() {
         reclaimZombies()
         def batch = claimBatch()
-        batch.each { OutboxEvent row -> deliver(row) }
+        deliverBatch(batch)
         batch.size()
     }
 
@@ -105,36 +108,76 @@ class OutboxRelay {
         if (ids.isEmpty()) return []
         int claimed = outbox.claim(ids, ownerId, Instant.now())
         if (claimed == 0) return []
-        ids = ids.subList(0, Math.min(claimed, ids.size()))
-        outbox.findAllById(ids)
+        // UPDATE ... IN (:ids) 的受影响行数不保证对应前 claimed 个 id；
+        // 必须按认领者 + 状态过滤实际拿到的行，否则会把未认领/他人持有的事件也投出去。
+        outbox.findAllById(ids).findAll {
+            it.status == com.acme.shop.domain.OutboxEvent.Status.CLAIMED && ownerId == it.claimedBy
+        }
     }
 
-    /** 事务外投递。任何异常都不外抛 —— 一批里一条失败不应影响同批其余事件。 */
+    /** 事务外投递单条（供测试/手动重放复用）。 */
     void deliver(OutboxEvent row) {
-        DomainEvent evt = registry.fromJson(row.eventType, row.payload)
-        if (evt == null) {
-            // 无法反序列化：重试也没用，直接 DEAD，避免毒消息占槽
-            deadLetter(row, 'UNPARSEABLE_PAYLOAD')
-            return
-        }
-        try {
-            def resp = eventBridge.putEvents(PutEventsRequest.builder()
-                    .entries(PutEventsRequestEntry.builder()
+        deliverBatch([row])
+    }
+
+    /** 事务外批量投递：每 10 条一次 putEvents，单条反序列化/投递失败不影响同批其余事件。 */
+    void deliverBatch(List<OutboxEvent> rows) {
+        if (rows == null || rows.isEmpty()) return
+        for (int off = 0; off < rows.size(); off += PUT_EVENTS_CHUNK) {
+            List<OutboxEvent> chunk = rows.subList(off, Math.min(off + PUT_EVENTS_CHUNK, rows.size()))
+            List<OutboxEvent> sendable = [] as List<OutboxEvent>
+            List<PutEventsRequestEntry> entries = [] as List<PutEventsRequestEntry>
+            Map<Long, String> poison = [:]
+            for (OutboxEvent row : chunk) {
+                try {
+                    DomainEvent evt = registry.fromJson(row.eventType, row.payload)
+                    if (evt == null) {
+                        // 无法反序列化：重试也没用，直接 DEAD，避免毒消息占槽
+                        poison.put(row.id, 'UNPARSEABLE_PAYLOAD')
+                        continue
+                    }
+                    sendable << row
+                    entries << PutEventsRequestEntry.builder()
                             .eventBusName(busName)
                             .source(source)
                             .detailType(row.eventType)
                             .detail(row.payload)
-                            .build())
-                    .build())
-            if (resp.failedEntryCount() > 0) {
-                def entry = resp.entries().find { it.errorCode() }
-                throw new IllegalStateException("EventBridge rejected: ${entry?.errorCode()} ${entry?.errorMessage()}")
+                            .build()
+                } catch (Exception e) {
+                    poison.put(row.id, truncate(e.message))
+                }
             }
-            outbox.markSent(row.id)
-            metrics.outboxDelivered('SENT')
-            log.debug('outbox {} sent id={} aggregate={}', row.eventType, row.id, row.aggregateId)
-        } catch (Exception e) {
-            retryOrDie(row, e)
+            poison.each { Long id, String reason ->
+                def row = chunk.find { it.id == id }
+                if (row != null) {
+                    try {
+                        deadLetter(row, reason)
+                    } catch (Exception e) {
+                        log.error('outbox dead-letter failed id={}: {}', row.id, e.message)
+                    }
+                }
+            }
+            if (entries.isEmpty()) continue
+            try {
+                def resp = eventBridge.putEvents(PutEventsRequest.builder().entries(entries).build())
+                def results = resp.entries()
+                for (int i = 0; i < sendable.size(); i++) {
+                    OutboxEvent row = sendable[i]
+                    def entry = i < results.size() ? results[i] : null
+                    if (entry != null && entry.errorCode()) {
+                        retryOrDie(row, new IllegalStateException("EventBridge rejected: ${entry.errorCode()} ${entry.errorMessage()}"))
+                    } else {
+                        outbox.markSent(row.id)
+                        metrics.outboxDelivered('SENT')
+                        log.debug('outbox {} sent id={} aggregate={}', row.eventType, row.id, row.aggregateId)
+                    }
+                }
+            } catch (Exception e) {
+                // 整批网络失败：逐条按退避策略处理，绝不把异常外抛中断主循环
+                for (OutboxEvent row : sendable) {
+                    retryOrDie(row, e)
+                }
+            }
         }
     }
 

@@ -41,8 +41,8 @@ interface RefundRepository extends CrudRepository<Refund, Long> {
                 AND (:customerId IS NULL OR customer_id = :customerId)
                 AND (:status IS NULL OR status = :status)
                 AND created_at >= :fromTime AND created_at < :toTime
-                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')
-                AND (:payNoPattern IS NULL OR LOWER(pay_no) LIKE :payNoPattern ESCAPE '\\')
+                AND (:orderNoPattern IS NULL OR order_no LIKE :orderNoPattern ESCAPE '\\')
+                AND (:payNoPattern IS NULL OR pay_no LIKE :payNoPattern ESCAPE '\\')
               ORDER BY id DESC
               LIMIT :limit OFFSET :offset''')
     List<Refund> searchPage(String tenantId, @Nullable String customerId, @Nullable String status,
@@ -55,8 +55,8 @@ interface RefundRepository extends CrudRepository<Refund, Long> {
                 AND (:customerId IS NULL OR customer_id = :customerId)
                 AND (:status IS NULL OR status = :status)
                 AND created_at >= :fromTime AND created_at < :toTime
-                AND (:orderNoPattern IS NULL OR LOWER(order_no) LIKE :orderNoPattern ESCAPE '\\')
-                AND (:payNoPattern IS NULL OR LOWER(pay_no) LIKE :payNoPattern ESCAPE '\\')''')
+                AND (:orderNoPattern IS NULL OR order_no LIKE :orderNoPattern ESCAPE '\\')
+                AND (:payNoPattern IS NULL OR pay_no LIKE :payNoPattern ESCAPE '\\')''')
     long countSearch(String tenantId, @Nullable String customerId, @Nullable String status,
                      Instant fromTime, Instant toTime,
                      @Nullable String orderNoPattern, @Nullable String payNoPattern)

@@ -171,7 +171,7 @@ class IdentityScopeSpec extends Specification {
                 ChargeView)
 
         def body = mockChannel.simulatePaidBody(order.payNo, order.totalCents)
-        def sign = DigestUtils.sha256Hex(body + '|mock-secret')
+        def sign = mockChannel.signCallback(body)
 
         when: '伪造 X-Tenant-Id 头也应被忽略，租户由 payNo 反查'
         def ack = httpClient.toBlocking().retrieve(

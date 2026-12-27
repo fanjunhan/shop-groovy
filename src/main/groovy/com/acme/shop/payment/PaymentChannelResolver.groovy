@@ -12,7 +12,6 @@ import org.slf4j.LoggerFactory
 
 import java.time.Instant
 import java.time.temporal.ChronoUnit
-import java.util.concurrent.ThreadLocalRandom
 
 /**
  * 支付单创建与查询（事务内部分）。从 OrderService 中剥离，避免订单服务直接依赖渠道实现。
@@ -28,7 +27,7 @@ class PaymentChannelResolver {
     private final PaymentRepository payments
     private final PaymentLedgerRepository ledger
     private final ChannelRouter router
-    private final long payTtlMinutes
+    private final long payTtlSeconds
 
     PaymentChannelResolver(PaymentRepository payments,
                            PaymentLedgerRepository ledger,
@@ -37,7 +36,7 @@ class PaymentChannelResolver {
         this.payments = payments
         this.ledger = ledger
         this.router = router
-        this.payTtlMinutes = com.acme.shop.service.OrderService.parseMinutes(payTtl)
+        this.payTtlSeconds = com.acme.shop.service.OrderService.parseSeconds(payTtl, 900L)
     }
 
     /** 默认渠道 = 白名单第一个，避免调用方到处硬编码 MOCK。 */
@@ -63,7 +62,7 @@ class PaymentChannelResolver {
         String name = router.route(channel).name()
         def p = payments.save(new Payment(
                 tenantId: tenantId,
-                payNo: generatePayNo(),
+                payNo: PaymentService.generatePayNo(),
                 orderId: order.id,
                 orderNo: order.orderNo,
                 customerId: order.customerId,
@@ -71,7 +70,7 @@ class PaymentChannelResolver {
                 status: Payment.Status.PENDING,
                 payAmountCents: order.totalCents,      // 快照，之后不可变
                 currency: order.currency,
-                expiresAt: order.expiresAt ?: Instant.now().plus(payTtlMinutes, ChronoUnit.MINUTES),
+                expiresAt: order.expiresAt ?: Instant.now().plus(payTtlSeconds, ChronoUnit.SECONDS),
                 idempotencyKey: "${order.idempotencyKey}:${name}"))
         ledger.save(new PaymentLedger(tenantId, p.id, p.payNo, p.orderNo, PaymentLedger.Action.CREATED,
                 p.payAmountCents, p.currency, p.channel, null, 'ORDER_CREATE', null))
@@ -98,7 +97,4 @@ class PaymentChannelResolver {
         n
     }
 
-    private static String generatePayNo() {
-        "PAY${Instant.now().getEpochSecond()}${ThreadLocalRandom.current().nextInt(1000, 9999)}"
-    }
 }

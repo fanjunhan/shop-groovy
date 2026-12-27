@@ -2,10 +2,15 @@ package com.acme.shop.payment.channel
 
 import com.acme.shop.error.ApiException
 import groovy.transform.CompileStatic
+import io.micronaut.context.annotation.Value
 import jakarta.inject.Singleton
+
+import io.micronaut.scheduling.annotation.Scheduled
+import org.slf4j.LoggerFactory
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -34,6 +39,26 @@ class MockChannel implements PaymentChannel {
     private final Map<String, Long> paidAmounts = new ConcurrentHashMap<>()
     /** 测试辅助：下一次新的退款请求强制失败一次 */
     private final java.util.concurrent.atomic.AtomicBoolean failNextRefund = new java.util.concurrent.atomic.AtomicBoolean(false)
+    /** 最近访问时间（epochSecond）：供定时清理过期内存条目，避免长驻进程内存泄漏 */
+    private final Map<String, Long> lastSeen = new ConcurrentHashMap<>()
+    private static final long TTL_SECONDS = 24 * 3600L
+    private static final log = LoggerFactory.getLogger(MockChannel)
+
+    /**
+     * MOCK 回调签名密钥的唯一权威来源：环境变量 MOCK_CALLBACK_SECRET
+     * （Micronaut 属性 mock.callback-secret，默认 mock-secret）。
+     * Vite 本地代理与端到端联调脚本读取同一个环境变量，三端不再各自硬编码。
+     */
+    private final String callbackSecret
+
+    MockChannel(@Value('${mock.callback-secret:mock-secret}') String callbackSecret) {
+        this.callbackSecret = callbackSecret
+    }
+
+    /** 生成合法签名：sha256(body + '|' + callbackSecret)，供测试辅助与联调对齐。 */
+    String signCallback(String body) {
+        DigestUtils.sha256Hex(body + '|' + callbackSecret)
+    }
 
     @Override String name() { 'MOCK' }
 
@@ -48,6 +73,7 @@ class MockChannel implements PaymentChannel {
                     credentialType: 'APP_TOKEN', rawResponse: '{"mock":"slow"}')
         }
         trades.putIfAbsent(req.payNo, tradeNo)
+        lastSeen.put('T:' + req.payNo, Instant.now().epochSecond)
         new ChargeResult(channelTradeNo: tradeNo, credential: 'mock://pay/' + tradeNo,
                 credentialType: 'URL', rawResponse: '{"mock":"ok"}')
     }
@@ -68,7 +94,7 @@ class MockChannel implements PaymentChannel {
         if (!sign) throw new ApiException.BadRequest('回调缺少签名头', 'CALLBACK_VERIFY_FAILED')
         def m = new groovy.json.JsonSlurper().parseText(rawBody) as Map
         String body = (String) m.body ?: rawBody
-        String expect = DigestUtils.sha256Hex(body + '|mock-secret')
+        String expect = signCallback(body)
         if (!MessageDigest.isEqual(sign.getBytes(StandardCharsets.UTF_8), expect.getBytes(StandardCharsets.UTF_8))) {
             throw new ApiException.BadRequest('回调验签失败', 'CALLBACK_VERIFY_FAILED')
         }
@@ -99,7 +125,7 @@ class MockChannel implements PaymentChannel {
         if (!sign) throw new ApiException.BadRequest('退款回调缺少签名头', 'CALLBACK_VERIFY_FAILED')
         def m = new groovy.json.JsonSlurper().parseText(rawBody) as Map
         String body = (String) m.body ?: rawBody
-        String expect = DigestUtils.sha256Hex(body + '|mock-secret')
+        String expect = signCallback(body)
         if (!MessageDigest.isEqual(sign.getBytes(StandardCharsets.UTF_8), expect.getBytes(StandardCharsets.UTF_8))) {
             throw new ApiException.BadRequest('退款回调验签失败', 'CALLBACK_VERIFY_FAILED')
         }
@@ -125,7 +151,8 @@ class MockChannel implements PaymentChannel {
         refundChannelStatus.put(refundNo, status)
         new RefundCallbackResult(eventId: eventId, refundNo: refundNo, payNo: payNo,
                 channelRefundNo: channelRefundNo ?: existing.channelRefundNo,
-                status: status, message: (String) m.message,
+                status: status, amountCents: (m.amountCents as Number)?.longValue(),
+                message: (String) m.message,
                 settledAtEpochMilli: (m.settledAt as Number)?.longValue(), rawBody: body)
     }
 
@@ -156,7 +183,30 @@ class MockChannel implements PaymentChannel {
                     rawResponse: raw)
         }
         refunds.put(req.refundNo, r)
+        lastSeen.put('R:' + req.refundNo, Instant.now().epochSecond)
         r
+    }
+
+    /** 定时清理 24 小时未访问的 Mock 渠道内存记录，避免长驻进程无界增长。 */
+    @Scheduled(fixedDelay = '1h', initialDelay = '1h')
+    void evictExpired() {
+        long cutoff = Instant.now().epochSecond - TTL_SECONDS
+        int removed = 0
+        for (def e : lastSeen.entrySet()) {
+            if (e.value >= cutoff) continue
+            if (!lastSeen.remove(e.key, e.value)) continue
+            String key = e.key
+            if (key.startsWith('T:')) {
+                String no = key.substring(2)
+                trades.remove(no); paidExternally.remove(no); paidAmounts.remove(no)
+                removed++
+            } else if (key.startsWith('R:')) {
+                String no = key.substring(2)
+                refunds.remove(no); refundChannelStatus.remove(no)
+                removed++
+            }
+        }
+        if (removed > 0) log.info('MockChannel evicted {} expired in-memory records', removed)
     }
 
     /** 测试辅助：让下一次新的退款请求返回 FAILED（验证失败后重试链路）。 */
@@ -169,14 +219,12 @@ class MockChannel implements PaymentChannel {
      * 渠道回调 URL 为 POST /api/refunds/notify/{channel}。
      */
     String simulateRefundCallbackBody(String refundNo, String payNo, String channelRefundNo,
-                                      String status = 'SUCCEEDED', boolean dup = false) {
-        groovy.json.JsonOutput.toJson([
-                refundNo: refundNo,
-                payNo: payNo,
-                channelRefundNo: channelRefundNo,
-                status: status,
-                settledAt: System.currentTimeMillis(),
-                dup: dup])
+                                      String status = 'SUCCEEDED', boolean dup = false,
+                                      Long amountCents = null) {
+        def body = [refundNo: refundNo, payNo: payNo, channelRefundNo: channelRefundNo,
+                    status: status, settledAt: System.currentTimeMillis(), dup: dup]
+        if (amountCents != null) body.amountCents = amountCents
+        groovy.json.JsonOutput.toJson(body)
     }
 
     /**
@@ -184,7 +232,7 @@ class MockChannel implements PaymentChannel {
      * 使用方式：MockChannel.SignatureHeaders(body) 放入 MockHttpHeaders。
      */
     Map<String, String> refundCallbackHeaders(String body) {
-        ['X-Mock-Sign': DigestUtils.sha256Hex(body + '|mock-secret')]
+        ['X-Mock-Sign': signCallback(body)]
     }
 
     /**
@@ -195,6 +243,7 @@ class MockChannel implements PaymentChannel {
         trades.putIfAbsent(outTradeNo, 'MOCK-T' + DigestUtils.sha256Hex("${outTradeNo}|${amountCents}"))
         paidExternally.add(outTradeNo)
         paidAmounts.put(outTradeNo, amountCents)
+        lastSeen.put('T:' + outTradeNo, Instant.now().epochSecond)
     }
 
     /** 测试辅助：生成「渠道明确失败」的回调报文。 */

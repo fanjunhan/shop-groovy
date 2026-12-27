@@ -526,3 +526,13 @@ CREATE TABLE IF NOT EXISTS tenant_quota (
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
     UNIQUE (tenant_id, quota_key)
 );
+
+-- 性能评审修复：单号查询与定时范围扫描索引（与 V16__performance_indexes.sql 对齐）
+CREATE INDEX IF NOT EXISTS idx_order_status_paid_at      ON shop_order(status, paid_at, id);
+CREATE INDEX IF NOT EXISTS idx_order_tenant_order_no     ON shop_order(tenant_id, order_no);
+CREATE INDEX IF NOT EXISTS idx_order_tenant_fulfilled_at ON shop_order(tenant_id, fulfilled_at, id);
+CREATE INDEX IF NOT EXISTS idx_payment_tenant_pay_no     ON shop_payment(tenant_id, pay_no);
+CREATE INDEX IF NOT EXISTS idx_payment_tenant_order_no   ON shop_payment(tenant_id, order_no);
+CREATE INDEX IF NOT EXISTS idx_refund_tenant_order_no    ON shop_refund(tenant_id, order_no);
+CREATE INDEX IF NOT EXISTS idx_return_tenant_order_no    ON order_return(tenant_id, order_no);
+CREATE INDEX IF NOT EXISTS idx_outbox_status_attempt     ON outbox_event(status, next_attempt_at, id);

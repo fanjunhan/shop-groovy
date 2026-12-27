@@ -94,7 +94,9 @@ class AuthService {
         String rateKey = "${req.tenantId.take(64)}|${req.username.trim().toLowerCase(java.util.Locale.ROOT).take(128)}"
         long nowMillis = System.currentTimeMillis()
         long windowMillis = loginWindowSeconds * 1000L
-        long retryAfter = rateLimiter.retryAfterSeconds(rateKey, loginMaxAttempts, nowMillis, windowMillis)
+        // 原子检查并预记本次尝试：并发爆破下不会出现「都通过检查、再一起记录」的 TOCTOU；
+        // 登录成功后 reset 清零，失败分支无需再单独 recordFailure。
+        long retryAfter = rateLimiter.checkAndRecordAttempt(rateKey, loginMaxAttempts, nowMillis, windowMillis)
         if (retryAfter > 0) {
             log.warn('login rate limited tenant={} user={} retryAfter={}s', req.tenantId, req.username, retryAfter)
             audit.record(req.tenantId, null, req.username, null, 'AUTH_LOGIN_RATE_LIMITED', 'SESSION',
@@ -104,7 +106,6 @@ class AuthService {
 
         def user = users.findByTenantIdAndUsername(req.tenantId, req.username).orElse(null)
         if (user == null || !user.active) {
-            rateLimiter.recordFailure(rateKey, nowMillis, windowMillis)
             log.warn('login failed tenant={} user={}: not found or inactive', req.tenantId, req.username)
             audit.record(req.tenantId, null, req.username, null, 'AUTH_LOGIN_FAILED', 'SESSION',
                     req.username, 'USER_NOT_FOUND_OR_INACTIVE')
@@ -112,7 +113,6 @@ class AuthService {
         }
 
         if (!BCrypt.checkpw(req.password, user.passwordHash)) {
-            rateLimiter.recordFailure(rateKey, nowMillis, windowMillis)
             log.warn('login failed tenant={} user={}: bad password', req.tenantId, req.username)
             audit.record(req.tenantId, String.valueOf(user.id), user.username, user.role, 'AUTH_LOGIN_FAILED',
                     'SESSION', user.username, 'BAD_PASSWORD')

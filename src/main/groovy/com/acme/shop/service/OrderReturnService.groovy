@@ -20,6 +20,7 @@ import jakarta.transaction.Transactional
 import org.slf4j.LoggerFactory
 
 import java.time.Instant
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -231,7 +232,8 @@ class OrderReturnService {
         }
     }
 
+    /** 退货单号与订单/支付/退款单号保持一致：全大写 ASCII，便于索引友好的模糊搜索。 */
     private static String generateReturnNo() {
-        "RT${Instant.now().getEpochSecond()}${UUID.randomUUID().toString().replace('-', '').substring(0, 16)}"
+        "RT${Instant.now().getEpochSecond()}${UUID.randomUUID().toString().replace('-', '').substring(0, 16).toUpperCase(Locale.ROOT)}"
     }
 }

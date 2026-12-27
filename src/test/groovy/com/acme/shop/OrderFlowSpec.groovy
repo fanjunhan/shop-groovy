@@ -36,7 +36,7 @@ class OrderFlowSpec extends Specification {
 
     /** 直接走 HTTP 打回调端点，覆盖「验签 → 租户解析 → 入账」整条链路 */
     private com.acme.shop.dto.CallbackAck postCallback(CreateOrderResponse resp, String body) {
-        def sign = com.acme.shop.payment.channel.DigestUtils.sha256Hex(body + '|mock-secret')
+        def sign = ctx.getBean(com.acme.shop.payment.channel.MockChannel).signCallback(body)
         postRaw('/api/payments/notify/MOCK', body, sign).getBody(com.acme.shop.dto.CallbackAck).orElse(null)
     }
 

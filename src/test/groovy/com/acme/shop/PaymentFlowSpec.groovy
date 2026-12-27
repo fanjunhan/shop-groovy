@@ -68,7 +68,7 @@ class PaymentFlowSpec extends Specification {
     }
 
     private def ack(String payNo, String body) {
-        def sign = DigestUtils.sha256Hex(body + '|mock-secret')
+        def sign = mock.signCallback(body)
         httpClient.toBlocking().exchange(
                 HttpRequest.POST("/api/payments/notify/MOCK", body)
                         .header('X-Tenant-Id', T).header('X-Mock-Sign', sign))

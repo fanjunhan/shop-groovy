@@ -4,6 +4,7 @@ import com.acme.shop.domain.Order
 import com.acme.shop.dto.Page
 import com.acme.shop.dto.PaymentView
 import com.acme.shop.error.ApiException
+import com.acme.shop.error.JdbcErrorClassifier
 import com.acme.shop.event.OrderPlaced
 import com.acme.shop.payment.channel.CallbackResult
 import com.acme.shop.payment.channel.ChannelQueryResult
@@ -27,7 +28,7 @@ import jakarta.transaction.Transactional
 import org.slf4j.LoggerFactory
 
 import java.time.Instant
-import java.util.concurrent.ThreadLocalRandom
+import java.util.Locale
 
 /**
  * 支付域门面：预下单、回调入账、查单兜底、关单。
@@ -103,28 +104,79 @@ class PaymentService {
         if (Payment.isTerminal(p.status)) {
             throw new ApiException.Conflict("支付单 ${payNo} 已${p.status}，请重新发起支付", 'PAYMENT_ALREADY_TERMINAL')
         }
-        if (p.channelTradeNo) {
+        if (p.channelTradeNo && !Payment.isChargeClaim(p.channelTradeNo)) {
             // 已预下单过：幂等返回，不重复向渠道下单（防止用户连点产生多笔渠道交易）
-            return new ChargeResult(channelTradeNo: p.channelTradeNo, credential: "mock://pay/${p.channelTradeNo}",
-                    credentialType: 'URL', rawResponse: '{"idempotent":true}')
+            return idempotentCharge(p.channelTradeNo)
         }
+        if (Payment.isChargeClaim(p.channelTradeNo)) {
+            throw new ApiException.Conflict('支付单正在预下单中，请稍后重试', 'CHARGE_IN_PROGRESS')
+        }
+
+        // 先原子 CAS 占位，再在事务外调渠道：两个并发 charge 只有一个能进入渠道，
+        // 从源头杜绝「双预下单 + 落选方渠道交易无记录也不 close」的孤儿扣款风险。
+        String placeholder = Payment.newChargeClaim()
+        int claimed = payments.claimCharge(tenantId, p.id, placeholder, Instant.now())
+        if (claimed != 1) {
+            def cur = payments.findByTenantIdAndId(tenantId, p.id).orElse(null)
+            if (cur != null && !Payment.isTerminal(cur.status) && cur.channelTradeNo &&
+                    !Payment.isChargeClaim(cur.channelTradeNo)) {
+                return idempotentCharge(cur.channelTradeNo)
+            }
+            throw new ApiException.Conflict("支付单 ${payNo} 状态已变更，请刷新后重试", 'PAYMENT_STATE_CHANGED')
+        }
+
         PaymentChannel ch = router.route(p.channel)
         def req = new CreateChargeRequest(tenantId: tenantId, payNo: p.payNo, orderNo: p.orderNo,
                 customerId: p.customerId, amountCents: p.payAmountCents, currency: p.currency,
                 subject: "订单 ${p.orderNo}", returnUrl: null, channelHint: null)
 
         // ---- 事务外网络调用 ----
-        ChargeResult r = ch.create(req)
-
-        // 回填渠道交易号（可能晚于回调到达；此时支付单已 PAID，回填失败无妨）
-        int n = payments.bindChannelTradeNo(tenantId, p.id, r.channelTradeNo, Instant.now())
-        ledger.save(new PaymentLedger(tenantId, p.id, p.payNo, p.orderNo, PaymentLedger.Action.CHARGE_CREATED,
-                0L, p.currency, p.channel, r.channelTradeNo, 'CHARGE',
-                PaymentLedger.truncate(r.rawResponse, rawPayloadMax)))
-        if (n != 1) {
-            log.warn('bindChannelTradeNo 未命中（支付单可能已被回调推进）tenant={} payNo={}', tenantId, payNo)
+        ChargeResult r
+        try {
+            r = ch.create(req)
+        } catch (Exception e) {
+            // 渠道调用失败：释放占位，允许后续重试
+            payments.releaseChargeClaim(tenantId, p.id, placeholder, Instant.now())
+            throw e
         }
-        r
+
+        try {
+            int n = payments.finalizeChannelTradeNo(tenantId, p.id, placeholder, r.channelTradeNo, Instant.now())
+            if (n != 1) {
+                // 占位已被并发回调入账或他路径改写：绝不盲目 close 已入账交易
+                def cur = payments.findByTenantIdAndId(tenantId, p.id).orElse(null)
+                if (cur != null && cur.status == Payment.Status.PAID) {
+                    log.info('charge finalized after callback paid payNo={}', payNo)
+                } else if (cur != null && cur.channelTradeNo && !Payment.isChargeClaim(cur.channelTradeNo)) {
+                    return idempotentCharge(cur.channelTradeNo)
+                } else {
+                    closeOrphanCharge(ch, p.payNo, payNo)
+                    throw new ApiException.Conflict("支付单 ${payNo} 状态已变更，渠道交易已回收", 'PAYMENT_STATE_CHANGED')
+                }
+            }
+            ledger.save(new PaymentLedger(tenantId, p.id, p.payNo, p.orderNo, PaymentLedger.Action.CHARGE_CREATED,
+                    0L, p.currency, p.channel, r.channelTradeNo, 'CHARGE',
+                    PaymentLedger.truncate(r.rawResponse, rawPayloadMax)))
+            r
+        } catch (Exception e) {
+            // 本地落库失败时渠道交易已成孤儿，主动关闭回收（回调已入账分支已排除）
+            if (!(e instanceof ApiException)) closeOrphanCharge(ch, p.payNo, payNo)
+            throw e
+        }
+    }
+
+    private static ChargeResult idempotentCharge(String tradeNo) {
+        new ChargeResult(channelTradeNo: tradeNo, credential: "mock://pay/${tradeNo}",
+                credentialType: 'URL', rawResponse: '{"idempotent":true}')
+    }
+
+    private void closeOrphanCharge(PaymentChannel ch, String outTradeNo, String payNo) {
+        try {
+            ch.close(outTradeNo)
+            log.warn('closed orphan channel trade payNo={} outTradeNo={}', payNo, outTradeNo)
+        } catch (Exception e) {
+            log.warn('failed to close orphan channel trade payNo={}: {}', payNo, e.message)
+        }
     }
 
     // ==================== 2. 渠道回调 ====================
@@ -140,39 +192,50 @@ class PaymentService {
             new ApiException.NotFound("支付单 ${cb.outTradeNo} 不存在", 'PAYMENT_NOT_FOUND')
         }
 
-        // ① 重放屏障：先插收据。冲突 = 渠道重复通知，直接 ack，不重复入账
+        // 收据与入账必须在同一个本地事务：业务异常回滚时收据一起消失，
+        // 渠道重投仍能重新进入；否则「先提交收据、后入账失败」会把通知永久吞掉。
+        // PG 唯一键冲突会让事务进入 25P02 aborted 状态，必须在事务内立即抛信号异常退出，
+        // 由事务框架回滚，绝不能在 aborted 事务中继续写 SQL 或把 COMMIT 当作成功。
+        CallbackOutcome outcome
         try {
-            receipts.save(new CallbackReceipt(tenantId, p.id, p.channel, cb.eventId, cb.status))
-        } catch (Exception e) {
-            if (isDuplicateKey(e)) {
-                log.info('duplicate callback acked eventId={} payNo={}', cb.eventId, p.payNo)
-                return CallbackOutcome.DUPLICATED
+            outcome = transactionOperations.executeWrite { status ->
+                // ① 重放屏障：先插收据。冲突 = 渠道重复通知，直接 ack，不重复入账
+                try {
+                    receipts.save(new CallbackReceipt(tenantId, p.id, p.channel, cb.eventId, cb.status))
+                } catch (Exception e) {
+                    JdbcErrorClassifier.rethrowUnlessDuplicateKey(e,
+                            'payment callback receipt insert failed eventId={} payNo={}', cb.eventId, p.payNo)
+                }
+
+                // ② 金额校验：以本地应付为准，渠道金额不符一律拒绝（防篡改）
+                // 这里是应用层 ApiException（未触碰 DB），事务未中止，可继续记差异台账
+                try {
+                    p.verifyAmount(cb.amountCents ?: -1L)
+                } catch (ApiException e) {
+                    log.error('AMOUNT MISMATCH payNo={} local={} channel={}', p.payNo, p.payAmountCents, cb.amountCents)
+                    ledger.save(new PaymentLedger(tenantId, p.id, p.payNo, p.orderNo,
+                            PaymentLedger.Action.RECONCILE_MISMATCH, cb.amountCents ?: 0L, p.currency,
+                            p.channel, cb.channelTradeNo, (cb.source ?: SRC_CALLBACK), "amount mismatch: ${e.message}"))
+                    // 不抛异常：已插收据，避免渠道无限重投；但必须告警人工介入
+                    return CallbackOutcome.AMOUNT_MISMATCH
+                }
+
+                // ③ 按渠道状态分派（confirmPaid / failPayment 的 @Transactional 加入当前事务）
+                switch (cb.status) {
+                    case 'SUCCESS': return confirmPaid(tenantId, p, cb.channelTradeNo,
+                            Instant.ofEpochMilli(cb.paidAtEpochMilli ?: System.currentTimeMillis()), (cb.source ?: SRC_CALLBACK), cb.rawBody)
+                    case 'FAILED':  return failPayment(tenantId, p, 'CHANNEL_REJECTED', '渠道返回支付失败', (cb.source ?: SRC_CALLBACK), cb.rawBody)
+                    case 'CLOSED':  return failPayment(tenantId, p, 'CHANNEL_CLOSED', '渠道侧已关单', (cb.source ?: SRC_CALLBACK), cb.rawBody)
+                    default:
+                        log.warn('unknown callback status {} payNo={}', cb.status, p.payNo)
+                        return CallbackOutcome.IGNORED
+                }
             }
-            throw e
+        } catch (JdbcErrorClassifier.DuplicateKeySignal ignored) {
+            log.info('duplicate callback acked eventId={} payNo={}', cb.eventId, p.payNo)
+            return CallbackOutcome.DUPLICATED
         }
-
-        // ② 金额校验：以本地应付为准，渠道金额不符一律拒绝（防篡改）
-        try {
-            p.verifyAmount(cb.amountCents ?: -1L)
-        } catch (ApiException e) {
-            log.error('AMOUNT MISMATCH payNo={} local={} channel={}', p.payNo, p.payAmountCents, cb.amountCents)
-            ledger.save(new PaymentLedger(tenantId, p.id, p.payNo, p.orderNo,
-                    PaymentLedger.Action.RECONCILE_MISMATCH, cb.amountCents ?: 0L, p.currency,
-                    p.channel, cb.channelTradeNo, (cb.source ?: SRC_CALLBACK), "amount mismatch: ${e.message}"))
-            // 不抛异常：已插收据，避免渠道无限重投；但必须告警人工介入
-            return CallbackOutcome.AMOUNT_MISMATCH
-        }
-
-        // ③ 按渠道状态分派
-        switch (cb.status) {
-            case 'SUCCESS': return confirmPaid(tenantId, p, cb.channelTradeNo,
-                    Instant.ofEpochMilli(cb.paidAtEpochMilli ?: System.currentTimeMillis()), (cb.source ?: SRC_CALLBACK), cb.rawBody)
-            case 'FAILED':  return failPayment(tenantId, p, 'CHANNEL_REJECTED', '渠道返回支付失败', (cb.source ?: SRC_CALLBACK), cb.rawBody)
-            case 'CLOSED':  return failPayment(tenantId, p, 'CHANNEL_CLOSED', '渠道侧已关单', (cb.source ?: SRC_CALLBACK), cb.rawBody)
-            default:
-                log.warn('unknown callback status {} payNo={}', cb.status, p.payNo)
-                return CallbackOutcome.IGNORED
-        }
+        outcome
     }
 
     /**
@@ -326,33 +389,50 @@ class PaymentService {
     @Timed('payment.retry')
     Payment retry(String tenantId, String payNo, String newChannel) {
         def old = require(tenantId, payNo)
-        def order = orders.findByTenantIdAndId(tenantId, old.orderId).orElseThrow {
-            new ApiException.NotFound('订单不存在', 'ORDER_NOT_FOUND')
-        }
-        if (order.status != Order.Status.PENDING_STOCK) {
-            throw new ApiException.Conflict("订单 ${order.orderNo} 状态 ${order.status} 不可重试支付", 'ORDER_STATE_INVALID')
-        }
-        if (order.expiresAt && Instant.now().isAfter(order.expiresAt)) {
-            throw new ApiException.Conflict('订单已过支付期限', 'ORDER_PAY_EXPIRED')
-        }
-        if (Payment.isTerminal(old.status)) {
-            // 旧单已终态，直接复用它对应的订单建新单
-            return newPaymentFor(tenantId, order, newChannel ?: old.channel)
-        }
 
-        String channelToClose = old.channel
+        String channelToClose = null
+        String payNoToClose = null
+        // 订单状态与旧单终态裁决全部在事务内以最新行完成，避免读到事务外旧快照后
+        // 对已被并发回调推进 PAID 的订单新建待支付单导致重复付款。
         Payment result = transactionOperations.executeWrite { status ->
-            payments.markTerminal(tenantId, old.id, Payment.Status.CLOSED, 'RETRY', '用户重试换新支付单', Instant.now())
-            ledger.save(new PaymentLedger(tenantId, old.id, old.payNo, old.orderNo, PaymentLedger.Action.CLOSED,
-                    0L, old.currency, old.channel, old.channelTradeNo, 'RETRY', "superseded by retry"))
-            newPaymentFor(tenantId, order, newChannel ?: old.channel)
+            Payment curPay = payments.findByTenantIdAndId(tenantId, old.id).orElseThrow {
+                new ApiException.NotFound("支付单 $payNo 不存在", 'PAYMENT_NOT_FOUND')
+            }
+            def order = orders.findByTenantIdAndId(tenantId, curPay.orderId).orElseThrow {
+                new ApiException.NotFound('订单不存在', 'ORDER_NOT_FOUND')
+            }
+            if (order.status != Order.Status.PENDING_STOCK) {
+                throw new ApiException.Conflict("订单 ${order.orderNo} 状态 ${order.status} 不可重试支付", 'ORDER_STATE_INVALID')
+            }
+            if (order.expiresAt && Instant.now().isAfter(order.expiresAt)) {
+                throw new ApiException.Conflict('订单已过支付期限', 'ORDER_PAY_EXPIRED')
+            }
+            if (Payment.isTerminal(curPay.status)) {
+                // 旧单已终态（上轮 FAILED / CLOSED），直接为同一订单建新单，无需再关闭
+                return newPaymentFor(tenantId, order, newChannel ?: curPay.channel)
+            }
+
+            int closed = payments.markTerminal(tenantId, curPay.id, Payment.Status.CLOSED,
+                    'RETRY', '用户重试换新支付单', Instant.now())
+            if (closed != 1) {
+                // 并发回调/关单已抢先改变旧单状态 —— 绝不 blindly 建新单
+                throw new ApiException.Conflict("支付单 ${curPay.payNo} 状态已变更，请刷新后重试", 'PAYMENT_STATE_CHANGED')
+            }
+            ledger.save(new PaymentLedger(tenantId, curPay.id, curPay.payNo, curPay.orderNo,
+                    PaymentLedger.Action.CLOSED, 0L, curPay.currency, curPay.channel,
+                    curPay.channelTradeNo, 'RETRY', "superseded by retry"))
+            channelToClose = curPay.channel
+            payNoToClose = curPay.payNo
+            newPaymentFor(tenantId, order, newChannel ?: curPay.channel)
         }
 
         // ---- 事务外：渠道关旧单 ----
-        try {
-            router.route(channelToClose).close(old.payNo)
-        } catch (Exception e) {
-            log.warn('channel close on retry payNo={}: {}', old.payNo, e.message)
+        if (channelToClose != null) {
+            try {
+                router.route(channelToClose).close(payNoToClose)
+            } catch (Exception e) {
+                log.warn('channel close on retry payNo={}: {}', payNoToClose, e.message)
+            }
         }
 
         result
@@ -457,20 +537,10 @@ class PaymentService {
 
     // ==================== 工具 ====================
 
-    private static boolean isDuplicateKey(Throwable e) {
-        Throwable c = e
-        while (c) {
-            String n = c.getClass().simpleName
-            if (n.contains('DuplicateKey') || n.contains('ConstraintViolation') || n.contains('IntegrityConstraint')) return true
-            if (c.message && (c.message.toLowerCase().contains('unique constraint') ||
-                    c.message.toLowerCase().contains('duplicate key'))) return true
-            c = c.cause
-        }
-        false
-    }
-
-    private static String generatePayNo() {
-        "PAY${Instant.now().getEpochSecond()}${ThreadLocalRandom.current().nextInt(1000, 9999)}"
+    /** 高熵支付单号：秒级时间戳 + 16 位大写十六进制随机（64 bit），与退款单号生成策略对齐。
+     *  主下单链路（PaymentChannelResolver）与重试链路（newPaymentFor）共用此唯一生成器。 */
+    static String generatePayNo() {
+        "PAY${Instant.now().getEpochSecond()}${UUID.randomUUID().toString().replace('-', '').substring(0, 16).toUpperCase(Locale.ROOT)}"
     }
 
     /** 回调处理结论。Controller 据此映射 HTTP 状态与渠道要求的响应体。 */

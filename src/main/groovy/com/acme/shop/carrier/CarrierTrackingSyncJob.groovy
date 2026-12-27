@@ -31,6 +31,7 @@ class CarrierTrackingSyncJob {
     private final TenantContext tenantContext
     private final int orderBatchSize
     private final int tenantBatchSize
+    private final int maxPages
     private final boolean dryRun
 
     CarrierTrackingSyncJob(OrderRepository orders,
@@ -38,12 +39,14 @@ class CarrierTrackingSyncJob {
                            TenantContext tenantContext,
                            @Nullable @Property(name = 'shop.carrier.tracking.sync.batch-size', defaultValue = '50') Integer batch,
                            @Nullable @Property(name = 'shop.carrier.tracking.sync.tenant-batch', defaultValue = '20') Integer tenantBatch,
+                           @Nullable @Property(name = 'shop.carrier.tracking.sync.max-pages', defaultValue = '20') Integer maxPages,
                            @Nullable @Property(name = 'shop.carrier.tracking.sync.dry-run', defaultValue = 'false') Boolean dryRun) {
         this.orders = orders
         this.trackingService = trackingService
         this.tenantContext = tenantContext
         this.orderBatchSize = Math.max(1, batch ?: 50)
         this.tenantBatchSize = Math.max(1, tenantBatch ?: 20)
+        this.maxPages = Math.max(1, maxPages ?: 20)
         this.dryRun = Boolean.TRUE.equals(dryRun)
     }
 
@@ -64,27 +67,36 @@ class CarrierTrackingSyncJob {
         totalAdded
     }
 
-    /** 指定租户执行一次同步（便于手动触发与测试）。 */
+    /** 指定租户执行一次同步（游标翻页，避免固定取前 N 条导致后续订单长期饥饿）。 */
     int syncTenant(String tenantId) {
-        List<Order> orders = tenantContext.runAs(tenantId) { orders.findActiveForCarrierSync(tenantId, orderBatchSize) }
-        if (orders.isEmpty()) return 0
         int added = 0
-        for (def o : orders) {
-            try {
-                if (dryRun) {
-                    log.warn('[dry-run] would sync carrier tracking tenant={} orderNo={} carrier={} trackingNo={}',
-                            tenantId, o.orderNo, o.carrier, o.trackingNo)
-                    continue
-                }
-                tenantContext.runAs(tenantId) {
-                    added += trackingService.sync(tenantId, o.orderNo, o.carrier, o.trackingNo)
-                }
-            } catch (Exception e) {
-                log.error('carrier sync failed tenant={} orderNo={} carrier={}: {}',
-                        tenantId, o.orderNo, o.carrier, e.message, e)
+        int scanned = 0
+        long cursor = 0L
+        for (int page = 0; page < maxPages; page++) {
+            List<Order> orders = tenantContext.runAs(tenantId) {
+                orders.findActiveForCarrierSyncAfter(tenantId, cursor, orderBatchSize)
             }
+            if (orders.isEmpty()) break
+            for (def o : orders) {
+                cursor = Math.max(cursor, o.id)
+                scanned++
+                try {
+                    if (dryRun) {
+                        log.warn('[dry-run] would sync carrier tracking tenant={} orderNo={} carrier={} trackingNo={}',
+                                tenantId, o.orderNo, o.carrier, o.trackingNo)
+                        continue
+                    }
+                    tenantContext.runAs(tenantId) {
+                        added += trackingService.sync(tenantId, o.orderNo, o.carrier, o.trackingNo)
+                    }
+                } catch (Exception e) {
+                    log.error('carrier sync failed tenant={} orderNo={} carrier={}: {}',
+                            tenantId, o.orderNo, o.carrier, e.message, e)
+                }
+            }
+            if (orders.size() < orderBatchSize) break
         }
-        if (added > 0) log.info('carrier tracking synced tenant={} orders={} added={}', tenantId, orders.size(), added)
+        if (added > 0) log.info('carrier tracking synced tenant={} orders={} added={}', tenantId, scanned, added)
         added
     }
 }

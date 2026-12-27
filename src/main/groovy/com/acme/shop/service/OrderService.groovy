@@ -24,7 +24,7 @@ import org.slf4j.LoggerFactory
 
 import java.time.Instant
 import java.time.temporal.ChronoUnit
-import java.util.concurrent.ThreadLocalRandom
+import java.util.Locale
 
 /**
  * 下单链路（v3.2：订单与支付解耦）。
@@ -67,8 +67,8 @@ class OrderService {
     private final PaymentChannelResolver paymentResolver
     private final IdempotencyService idempotency
     private final ObservabilitySupport metrics
-    private final long payTtlMinutes
-    private final int reservationTtlMinutes
+    private final long payTtlSeconds
+    private final long reservationTtlSeconds
 
     OrderService(OrderRepository orders,
                  OrderItemRepository items,
@@ -92,8 +92,8 @@ class OrderService {
         this.paymentResolver = paymentResolver
         this.idempotency = idempotency
         this.metrics = metrics
-        this.payTtlMinutes = parseMinutes(payTtl)
-        this.reservationTtlMinutes = parseMinutes(reservationTtl)
+        this.payTtlSeconds = parseSeconds(payTtl, 900L)
+        this.reservationTtlSeconds = parseSeconds(reservationTtl, 1800L)
     }
 
     // ==================== 下单 ====================
@@ -120,25 +120,30 @@ class OrderService {
         }
 
         def pk = IdempotencyService.pkOf(tenantId, idempotencyKey)
+        boolean idempotencySettled = false
         try {
             // 购物车为空也算一次「已处理」：否则用户空车重试会一直 400，
             // 且失败记录停留在 FAILED，无法回放
             if (cart.load(tenantId, customerId).isEmpty()) {
                 // 记为已处理：后续同 key 请求回放同一 400，而不是卡在 IN_PROGRESS
                 idempotency.complete(pk, claim.owner, 400, encode(CreateOrderResponse.EMPTY_CART))
+                idempotencySettled = true
                 metrics.orderPlaced('EMPTY_CART')
                 throw new ApiException.BadRequest('购物车为空', 'CART_EMPTY')
             }
             def resp = doCreate(tenantId, customerId, idempotencyKey, claim.owner)
             idempotency.complete(pk, claim.owner, 202, encode(resp))
+            idempotencySettled = true
             metrics.orderPlaced('SUCCESS')
             return resp
         } catch (ApiException e) {
-            idempotency.fail(pk, claim.owner)
+            // 已 COMPLETED 的幂等状态绝不能被 fail() 覆写回 FAILED：
+            // 否则用户加购后用同一 key 重试会真的再下一单
+            if (!idempotencySettled) idempotency.fail(pk, claim.owner)
             metrics.orderPlaced(e.code == 'INSUFFICIENT_STOCK' ? 'INSUFFICIENT_STOCK' : 'ERROR')
             throw e
         } catch (RuntimeException e) {
-            idempotency.fail(pk, claim.owner)
+            if (!idempotencySettled) idempotency.fail(pk, claim.owner)
             metrics.orderPlaced('ERROR')
             log.error('create order failed tenant={} customer={}: {}', tenantId, customerId, e.message, e)
             throw e
@@ -162,7 +167,7 @@ class OrderService {
                               totalCents: 0L,
                               currency: CURRENCY,
                               // PENDING_STOCK 由 OrderRepository 默认值给出：下单不等于支付成功
-                              expiresAt: Instant.now().plus(payTtlMinutes, ChronoUnit.MINUTES))
+                              expiresAt: Instant.now().plus(payTtlSeconds, ChronoUnit.SECONDS))
         order = orders.save(order)          // ③-a 先落 PENDING_STOCK，拿到主键
 
         long total = 0L
@@ -172,15 +177,21 @@ class OrderService {
                 def p = catalog.requireActiveProduct(tenantId, ci.productId)
                 if (ci.qty <= 0) throw new ApiException.BadRequest('购物车数量非法', 'QTY_INVALID')
 
-                int bucket = inventory.reserve(tenantId, p.id, ci.qty)     // ② 扣库存
-                hits << new Hit(p.id, p.sku, bucket, ci.qty)
+                // ② 扣库存：单桶不足但总量足够时自动跨桶拆分；先登记 hits 再写预留，
+                //    保证任一后续异常都能按桶完整回补本单已扣的全部切片。
+                List<InventoryService.Slice> slices = inventory.reserveBuckets(tenantId, p.id, ci.qty)
+                for (def s : slices) {
+                    hits << new Hit(p.id, p.sku, s.bucket, s.qty)
+                }
 
-                // ③-b 预留落库（此时已真实占用库存，bucketIndex 有效）
-                def r = reservations.save(new StockReservation(
-                        tenantId: tenantId, orderId: order.id, productId: p.id, sku: p.sku,
-                        qty: ci.qty, bucketIndex: bucket, status: StockReservation.Status.RESERVED,
-                        expiresAt: Instant.now().plus(payTtlMinutes + reservationTtlMinutes, ChronoUnit.MINUTES)))
-                assert r.id != null
+                // ③-b 逐桶预留落库（此时已真实占用库存，bucketIndex 有效）
+                for (def s : slices) {
+                    def r = reservations.save(new StockReservation(
+                            tenantId: tenantId, orderId: order.id, productId: p.id, sku: p.sku,
+                            qty: s.qty, bucketIndex: s.bucket, status: StockReservation.Status.RESERVED,
+                            expiresAt: Instant.now().plus(payTtlSeconds + reservationTtlSeconds, ChronoUnit.SECONDS)))
+                    assert r.id != null
+                }
 
                 orderItems << new com.acme.shop.domain.OrderItem(tenantId, p.id, p.sku, p.name, ci.qty, p.priceCents)
                 total += ci.qty * p.priceCents
@@ -337,11 +348,28 @@ class OrderService {
      */
     @Transactional(rollbackOn = Throwable)
     boolean expirePendingOrder(String tenantId, Long orderId, String orderNo, String customerId, long totalCents) {
+        expirePendingOrder(tenantId, orderId, orderNo, customerId, totalCents, 'PAYMENT_TIMEOUT')
+    }
+
+    /** 同事务版本：对账任务也复用它，避免「已 EXPIRED 但库存永久泄漏」的中间窗口。 */
+    @Transactional(rollbackOn = Throwable)
+    boolean expirePendingOrder(String tenantId, Long orderId, String orderNo, String customerId,
+                               long totalCents, String reason) {
         int moved = orders.transition(tenantId, orderId,
-                Order.Status.PENDING_STOCK, Order.Status.EXPIRED, 'PAYMENT_TIMEOUT')
+                Order.Status.PENDING_STOCK, Order.Status.EXPIRED, reason)
         if (moved != 1) return false
-        releaseByOrder(tenantId, orderId, 'payment-timeout')
+        releaseByOrder(tenantId, orderId, reason)
         outbox.append('ORDER', orderId, new OrderExpired(tenantId, orderNo, customerId, totalCents))
+        true
+    }
+
+    /** 存量 CREATED 订单收敛：条件迁移与库存回补同事务。 */
+    @Transactional(rollbackOn = Throwable)
+    boolean expireLegacyCreatedOrder(String tenantId, Long orderId) {
+        int moved = orders.transition(tenantId, orderId,
+                Order.Status.CREATED, Order.Status.CANCELLED, 'LEGACY_EXPIRED')
+        if (moved != 1) return false
+        releaseByOrder(tenantId, orderId, 'legacy-reconciliation')
         true
     }
 
@@ -360,8 +388,9 @@ class OrderService {
 
     // ==================== 工具 ====================
 
-    private static String hashOf(String tenantId, String customerId) {
-        Integer.toHexString(Objects.hash(tenantId, customerId)).toString()
+    /** 请求指纹：含渠道，使同一幂等键改换支付渠道时能被 KEY_REUSED 检出。 */
+    private String hashOf(String tenantId, String customerId) {
+        Integer.toHexString(Objects.hash(tenantId, customerId, defaultChannel())).toString()
     }
 
     private static CreateOrderResponse decode(String json) {
@@ -384,20 +413,19 @@ class OrderService {
                                        currency: r.currency, idempotentReplay: r.idempotentReplay])
     }
 
+    /** 高熵订单号：秒级时间戳 + 16 位大写十六进制随机（64 bit），全大写 ASCII 便于索引友好的单号模糊搜索。 */
     private static String generateOrderNo() {
-        "SO${Instant.now().getEpochSecond()}${ThreadLocalRandom.current().nextInt(1000, 9999)}"
+        "SO${Instant.now().getEpochSecond()}${UUID.randomUUID().toString().replace('-', '').substring(0, 16).toUpperCase(Locale.ROOT)}"
     }
 
+    /** 统一时长解析（支持 s/sec/m/min/h/d），秒级精度，避免「30s 被向上取整成 60s」。 */
+    static long parseSeconds(String v, long fallback) {
+        OrderAutoCompleteJob.parseSeconds(v, fallback)
+    }
+
+    /** 兼容旧调用方的分钟级封装；需要秒级精度时请使用 {@link #parseSeconds}。 */
     static long parseMinutes(String v) {
-        if (!v) return 15L
-        def m = v =~ /^\s*(\d+)\s*(m|min|h|s|sec)?\s*$/
-        if (!m.matches()) return 15L
-        long n = m.group(1).toLong()
-        switch (m.group(2)) {
-            case 'h': return n * 60
-            case 's': case 'sec': return Math.max(1L, n.intdiv(60))
-            default: return n
-        }
+        Math.max(1L, Math.floorDiv(parseSeconds(v, 900L), 60L))
     }
 
     private static final class Hit {

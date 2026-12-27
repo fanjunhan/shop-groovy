@@ -4,6 +4,7 @@ import com.acme.shop.domain.Order
 import com.acme.shop.domain.OrderReturn
 import com.acme.shop.dto.RefundView
 import com.acme.shop.error.ApiException
+import com.acme.shop.event.OrderCancelled
 import com.acme.shop.event.ReturnReceived
 import com.acme.shop.event.ReturnRefunded
 import com.acme.shop.payment.channel.ChannelRouter
@@ -25,6 +26,7 @@ import jakarta.inject.Singleton
 import org.slf4j.LoggerFactory
 
 import java.time.Instant
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -298,6 +300,18 @@ class RefundService {
             log.error('refund callback: payment missing refundNo={} paymentId={}', refund.refundNo, refund.paymentId)
             return false
         }
+        // 金额校验：与支付回调 verifyAmount 对称，以本地退款单应付为准。
+        // 不符时拒绝入账，写 RECONCILE_MISMATCH 台账留证并告警人工介入；
+        // 不抛异常，避免回调收据回滚导致渠道无限重投。
+        if (cb.amountCents != null && cb.amountCents.longValue() != refund.amountCents) {
+            log.error('REFUND AMOUNT MISMATCH refundNo={} local={} channel={}',
+                    refund.refundNo, refund.amountCents, cb.amountCents)
+            ledger.save(new PaymentLedger(tenantId, paid.id, paid.payNo, paid.orderNo,
+                    PaymentLedger.Action.RECONCILE_MISMATCH, cb.amountCents.longValue(), refund.currency,
+                    refund.channel, cb.channelRefundNo, 'REFUND_CALLBACK',
+                    "refund amount mismatch: local=${refund.amountCents} channel=${cb.amountCents}"))
+            return false
+        }
         boolean ok = cb.status == 'SUCCEEDED'
         String raw = cb.rawBody?.take(Math.max(1, rawPayloadMax))
         String failure = ok ? null : (cb.message ?: 'REFUND_FAILED')
@@ -352,7 +366,16 @@ class RefundService {
                 return false
             }
             final boolean isReturn = cur.returnNo != null
-            final boolean isPartial = cur.amountCents < paid.payAmountCents // 部分退款：金额 < 订单金额
+            // 是否「部分退款」必须看本单加上此前所有已成功退款后是否仍未覆盖实付金额，
+            // 不能用「本单金额 < 实付金额」推断：多笔部分退款的最后一笔会因此被误判为部分退款，
+            // 导致库存不回补且订单永远停在 RETURN_RECEIVED。
+            long refundedBefore = 0L
+            for (Refund prev : refunds.findByTenantIdAndOrderIdOrderByIdDesc(tenantId, orderId)) {
+                if (prev.id != cur.id && prev.status == Refund.Status.SUCCEEDED) {
+                    refundedBefore += prev.amountCents
+                }
+            }
+            final boolean isPartial = (refundedBefore + cur.amountCents) < paid.payAmountCents
             final String ledgerSource = isReturn ? 'RETURN' : 'REFUND'
             if (ok) {
                 if (refunds.markSucceeded(tenantId, cur.id, channelRefundNo, now) != 1) {
@@ -367,10 +390,14 @@ class RefundService {
                 }
                 // 全额退款：订单 → REFUNDED + 库存回补；部分退款：订单保持 RETURN_RECEIVED，不自动回补库存
                 if (!isPartial) {
-                    orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.REFUNDED, null)
+                    if (orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.REFUNDED, null) != 1) {
+                        throw new ApiException.Conflict("订单 ${cur.orderNo} 状态已变化，无法完成退款", 'RETURN_STATE_CHANGED')
+                    }
                     stockSupport.restockByOrder(tenantId, orderId, inventory, 'refund')
                 } else {
-                    orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.RETURN_RECEIVED, null)
+                    if (orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.RETURN_RECEIVED, null) != 1) {
+                        throw new ApiException.Conflict("订单 ${cur.orderNo} 状态已变化，无法记录退款", 'RETURN_STATE_CHANGED')
+                    }
                 }
                 ledger.save(new PaymentLedger(tenantId, paid.id, paid.payNo, paid.orderNo,
                         PaymentLedger.Action.REFUNDED, cur.amountCents, cur.currency,
@@ -378,6 +405,12 @@ class RefundService {
                 outbox.append('ORDER', orderId, new RefundSucceeded(tenantId, cur.refundNo, cur.orderNo,
                         cur.payNo, cur.customerId, cur.amountCents, cur.currency, cur.channel,
                         channelRefundNo, cur.reason))
+                // 发货超时自动取消：OrderCancelled 与 REFUNDED/outbox 同事务原子落地，
+                // 杜绝「退款已成功、事务外补写事件失败」导致下游永远收不到取消通知。
+                // reason 存在退款单上，使 recoverPending 补偿重试同样能补发该事件。
+                if (!isPartial && !isReturn && cur.reason == 'SHIP_TIMEOUT_AUTO') {
+                    outbox.append('ORDER', orderId, new OrderCancelled(tenantId, cur.orderNo, cur.customerId, 'SHIP_TIMEOUT'))
+                }
                 true
             } else {
                 if (refunds.markFailed(tenantId, cur.id, failure, now) != 1) {
@@ -387,9 +420,13 @@ class RefundService {
                     if (returns.markRefundFailed(tenantId, cur.returnNo, cur.refundNo, failure, now) != 1) {
                         throw new ApiException.Conflict("退货单 ${cur.returnNo} 状态已变化，无法记录退款失败", 'RETURN_STATE_CHANGED')
                     }
-                    orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.RETURN_RECEIVED, null)
+                    if (orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.RETURN_RECEIVED, null) != 1) {
+                        throw new ApiException.Conflict("订单 ${cur.orderNo} 状态已变化，无法记录退款失败", 'RETURN_STATE_CHANGED')
+                    }
                 } else {
-                    orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.PAID, null)
+                    if (orders.transition(tenantId, orderId, Order.Status.REFUNDING, Order.Status.PAID, null) != 1) {
+                        throw new ApiException.Conflict("订单 ${cur.orderNo} 状态已变化，无法回滚退款", 'RETURN_STATE_CHANGED')
+                    }
                 }
                 ledger.save(new PaymentLedger(tenantId, paid.id, paid.payNo, paid.orderNo,
                         PaymentLedger.Action.REFUND_FAILED, 0L, cur.currency,
@@ -420,9 +457,9 @@ class RefundService {
         RefundView.of(existing)
     }
 
-    /** 高熵退款单号：秒级时间戳 + 16 位十六进制随机（64 bit），避免同秒批量退款碰撞。 */
+    /** 高熵退款单号：秒级时间戳 + 16 位大写十六进制随机（64 bit），避免同秒批量退款碰撞。 */
     private static String generateRefundNo() {
-        "RF${Instant.now().getEpochSecond()}${UUID.randomUUID().toString().replace('-', '').substring(0, 16)}"
+        "RF${Instant.now().getEpochSecond()}${UUID.randomUUID().toString().replace('-', '').substring(0, 16).toUpperCase(Locale.ROOT)}"
     }
 
     private static final class ChannelOutcome {

@@ -91,25 +91,35 @@ class DailyReconciliationJob {
         if (dryRun) {
             log.warn('[dry-run] daily reconcile from={} to={}', from, to)
         }
-        def movements = ledgerRepo.findMoneyMovements(from, to, batchSize)
         def result = new ReconcileResult()
         def seenPayNos = new HashSet<String>()
-        for (def ledger : movements) {
-            if (!seenPayNos.add(ledger.payNo)) continue // 同一 payNo 只查一次
-            try {
-                def mismatch = checkOne(ledger)
-                if (mismatch) {
-                    result.mismatched++
-                } else {
-                    result.matched++
+        long cursor = 0L
+        int pages = 0
+        while (true) {
+            // 游标分页：超过 batchSize 的流水继续翻页，不再静默漏对账
+            def movements = ledgerRepo.findMoneyMovementsAfter(from, to, cursor, batchSize)
+            if (movements.isEmpty()) break
+            pages++
+            for (def ledger : movements) {
+                cursor = Math.max(cursor, ledger.id)
+                // 去重键必须含 tenant_id，避免跨租户同号把另一租户的对账跳过
+                if (!seenPayNos.add(ledger.tenantId + '|' + ledger.payNo)) continue
+                try {
+                    def mismatch = checkOne(ledger, from)
+                    if (mismatch) {
+                        result.mismatched++
+                    } else {
+                        result.matched++
+                    }
+                } catch (Exception e) {
+                    log.error('reconcile check failed tenant={} payNo={}: {}', ledger.tenantId, ledger.payNo, e.message, e)
+                    result.errors++
                 }
-            } catch (Exception e) {
-                log.error('reconcile check failed payNo={}: {}', ledger.payNo, e.message, e)
-                result.errors++
             }
+            if (movements.size() < batchSize) break
         }
-        log.info('daily reconcile result matched={} mismatched={} errors={} window=[{},{})',
-                result.matched, result.mismatched, result.errors, from, to)
+        log.info('daily reconcile result matched={} mismatched={} errors={} pages={} window=[{},{})',
+                result.matched, result.mismatched, result.errors, pages, from, to)
         result
     }
 
@@ -122,7 +132,7 @@ class DailyReconciliationJob {
     }
 
     /** 对单笔台账做渠道反查与金额比对。返回 true 表示发现了差异。 */
-    private boolean checkOne(PaymentLedger ledger) {
+    private boolean checkOne(PaymentLedger ledger, Instant windowFrom) {
         def pay = paymentRepo.findByTenantIdAndPayNo(ledger.tenantId, ledger.payNo).orElse(null)
         if (pay == null) {
             log.warn('reconcile: payNo={} not found locally, skip', ledger.payNo)
@@ -143,26 +153,28 @@ class DailyReconciliationJob {
 
         // 渠道状态 vs 本地状态
         if (remote.isPaid() && pay.status != Payment.Status.PAID) {
-            emitMismatch(pay, ledger, 'STATUS_MISMATCH', pay.status?.name(), remote.status,
+            return emitMismatch(pay, ledger, 'STATUS_MISMATCH', windowFrom, pay.status?.name(), remote.status,
                     ledger.amountCents, remote.paidAmountCents, 'channel says PAID but local is ' + pay.status)
-            return true
         }
 
         // 金额比对（仅 PAID 台账）
         if (ledger.action == PaymentLedger.Action.PAID && remote.paidAmountCents != null) {
             if (remote.paidAmountCents != ledger.amountCents) {
-                emitMismatch(pay, ledger, 'AMOUNT_MISMATCH', pay.status?.name(), remote.status,
+                return emitMismatch(pay, ledger, 'AMOUNT_MISMATCH', windowFrom, pay.status?.name(), remote.status,
                         ledger.amountCents, remote.paidAmountCents,
                         "local=${ledger.amountCents} channel=${remote.paidAmountCents}")
-                return true
             }
         }
         return false
     }
 
-    private void emitMismatch(Payment pay, PaymentLedger ledger, String type, String localStatus,
-                              String channelStatus, long localAmount, Long channelAmount, String detail) {
+    private boolean emitMismatch(Payment pay, PaymentLedger ledger, String type, Instant windowFrom,
+                                 String localStatus, String channelStatus, long localAmount, Long channelAmount, String detail) {
         String tenantId = pay.tenantId
+        if (!dryRun && ledgerRepo.countReconcileMismatchSince(pay.id, windowFrom) > 0) {
+            log.debug('reconcile mismatch already recorded payNo={} windowFrom={}, skip', pay.payNo, windowFrom)
+            return false
+        }
         def order = orderRepo.findByTenantIdAndId(tenantId, pay.orderId).orElse(null)
         String orderNo = order?.orderNo ?: pay.orderNo
         String channelStr = channelAmount == null ? 'null' : String.valueOf(channelAmount)
@@ -171,7 +183,7 @@ class DailyReconciliationJob {
 
         if (dryRun) {
             metrics.reconcile('MISMATCH_DRY_RUN')
-            return
+            return true
         }
 
         // 写台账 + 审计 + outbox（全部在 tenantContext 内）
@@ -189,6 +201,7 @@ class DailyReconciliationJob {
                             type, localStatus, channelStatus, amountStr, channelStr, detail))
             metrics.reconcile('MISMATCH')
         }
+        true
     }
 
     /** 对账执行结果（便于监控/测试断言）。 */
