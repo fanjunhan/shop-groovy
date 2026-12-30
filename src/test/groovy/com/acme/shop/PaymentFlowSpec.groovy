@@ -302,19 +302,39 @@ class PaymentFlowSpec extends Specification {
         given:
         def payNo = placeOrder('c9', 'i-9')
         def p = inTenant { payments.require(T, payNo) }
+
+        when: '渠道返回 FAILED 回调（amountCents=0）'
         ack(payNo, mock.simulateFailedBody(payNo))
 
-        when:
+        then: '支付单收敛为 FAILED，不再被误判为金额不符'
+        inTenant { payments.require(T, payNo).status == Payment.Status.FAILED }
+
+        when: '失败后换新支付单重试'
         def np = inTenant { payments.retry(T, payNo, 'MOCK') }
 
         then:
         np.payNo != payNo
         np.status == Payment.Status.PENDING
         np.payAmountCents == p.payAmountCents
-        inTenant { payments.require(T, payNo).status == Payment.Status.CLOSED }
+        inTenant { payments.require(T, payNo).status == Payment.Status.FAILED }
 
-        and: '同一订单现在有 1 张 PENDING（旧的已关，不是两张）'
+        and: '同一订单现在有 1 张 PENDING（旧单已 FAILED，不是两张）'
         inTenant { payments.listByOrder(T, p.orderId).count { it.status == Payment.Status.PENDING } == 1 }
+    }
+
+    def '对终态支付单重复 retry 复用已有 PENDING 单，不再撞唯一索引'() {
+        given:
+        def payNo = placeOrder('c9r', 'i-9r')
+        ack(payNo, mock.simulateFailedBody(payNo))
+
+        when:
+        def first = inTenant { payments.retry(T, payNo, 'MOCK') }
+        def second = inTenant { payments.retry(T, payNo, 'MOCK') }
+
+        then:
+        first.status == Payment.Status.PENDING
+        second.payNo == first.payNo
+        inTenant { payments.listByOrder(T, first.orderId).count { it.status == Payment.Status.PENDING } == 1 }
     }
 
     // ---------------- 租户隔离 ----------------

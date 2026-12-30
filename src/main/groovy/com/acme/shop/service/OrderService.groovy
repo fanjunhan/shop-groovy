@@ -224,14 +224,14 @@ class OrderService {
         }
     }
 
-    /** 事务提交后由 {@link #create} 调用方触发的渠道预下单，失败不回滚订单。 */
+    /** 带渠道覆盖的下单入口：临时设置默认渠道，结束后恢复原 ThreadLocal 值。 */
     CreateOrderResponse create(String tenantId, String customerId, String idempotencyKey, String channel) {
-        ThreadLocal<String> old = CHANNEL
+        String old = CHANNEL.get()
         if (channel) CHANNEL.set(channel)
         try {
             return create(tenantId, customerId, idempotencyKey)
         } finally {
-            if (channel) CHANNEL.remove()
+            if (old != null) CHANNEL.set(old) else CHANNEL.remove()
         }
     }
 
@@ -243,16 +243,18 @@ class OrderService {
     }
     // ==================== 取消 ====================
 
-    /** 用户/运营主动取消：条件迁移 + 释放库存 + 写取消事件（outbox）。 */
+    /** 用户/运营主动取消（仅未支付的 PENDING_STOCK 订单）：条件迁移 + 释放库存 + 写取消事件（outbox）。 */
     @Transactional(rollbackOn = Throwable)
     CreateOrderResponse cancel(String tenantId, String orderNo, String reason) {
         def order = orders.findByTenantIdAndOrderNo(tenantId, orderNo).orElseThrow {
             new ApiException.NotFound("订单 $orderNo 不存在", 'ORDER_NOT_FOUND')
         }
         String why = reason ?: 'USER_CANCEL'
-        // PENDING_STOCK 与 PAID 都可取消；同一条 SQL 里带 from 条件，并发重复取消只有一个能成功
+        // 仅 PENDING_STOCK 可取消；同一条 SQL 里带 from 条件，并发重复取消只有一个能成功。
+        // 已支付（PAID）订单不可走取消：取消路径不退款也不释放已 COMMITTED 库存，
+        // 已付款订单必须走退款接口（RefundService.refund 要求订单为 PAID）。
         int moved = orders.transitionAny(tenantId, order.id,
-                [Order.Status.PAID, Order.Status.PENDING_STOCK], Order.Status.CANCELLED, why)
+                [Order.Status.PENDING_STOCK], Order.Status.CANCELLED, why)
         if (moved != 1) {
             throw new ApiException.Conflict("订单 $orderNo 当前状态不可取消", 'ORDER_STATE_INVALID')
         }

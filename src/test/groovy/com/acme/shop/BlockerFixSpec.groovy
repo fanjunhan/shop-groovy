@@ -121,7 +121,8 @@ class BlockerFixSpec extends Specification {
                     status: Refund.Status.PENDING, reason: 'test'))
         }
         String body = groovy.json.JsonOutput.toJson([
-                refundNo: refundNo, status: 'SUCCEEDED', channelRefundNo: chRefund.channelRefundNo])
+                refundNo: refundNo, status: 'SUCCEEDED', channelRefundNo: chRefund.channelRefundNo,
+                amountCents: PRICE])
         String sign = mockChannel.signCallback(body)
 
         when: '刻意不带 X-Tenant-Id 与 Authorization'

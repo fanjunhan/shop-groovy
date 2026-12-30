@@ -137,7 +137,8 @@ class RefundCallbackController {
         // 4. 回 ACK：金额不符要显式区分于「重复/已收敛」，便于渠道与运维识别错账
         if (settled) {
             HttpResponse.ok([code: 'OK', refundNo: cb.refundNo, status: cb.status])
-        } else if (cb.amountCents != null && cb.amountCents.longValue() != refund.amountCents) {
+        } else if (refund.status == Refund.Status.PENDING &&
+                (cb.amountCents == null || cb.amountCents.longValue() != refund.amountCents)) {
             HttpResponse.ok([code: 'AMOUNT_MISMATCH', refundNo: cb.refundNo,
                              localAmountCents: refund.amountCents, channelAmountCents: cb.amountCents])
         } else {

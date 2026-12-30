@@ -293,7 +293,7 @@ class RemainingSuggestionsFixSpec extends Specification {
 
         when:
         def settled = service.settleByCallback(T, new RefundCallbackResult(
-                eventId: 'EVT-SHIP', refundNo: 'RF-SHIP-1', status: 'SUCCEEDED'))
+                eventId: 'EVT-SHIP', refundNo: 'RF-SHIP-1', status: 'SUCCEEDED', amountCents: 1000L))
 
         then:
         settled
@@ -367,5 +367,98 @@ class RemainingSuggestionsFixSpec extends Specification {
         resp.body().code == 'AMOUNT_MISMATCH'
         resp.body().localAmountCents == 1000L
         resp.body().channelAmountCents == 500L
+    }
+
+    def '退款回调缺失金额同样拒绝入账并写 RECONCILE_MISMATCH 台账'() {
+        given:
+        def r = new Refund(id: 57L, tenantId: T, refundNo: 'RF-AMT-4', orderId: 8L, orderNo: 'SO-AMT-4',
+                paymentId: 11L, payNo: 'PAY-AMT-4', customerId: 'c1', amountCents: 1000L,
+                currency: 'CNY', channel: 'MOCK', status: Refund.Status.PENDING, reason: 'USER_REFUND')
+        def p = new Payment(tenantId: T, payNo: 'PAY-AMT-4', orderNo: 'SO-AMT-4', payAmountCents: 1000L, currency: 'CNY')
+        def refunds = Mock(RefundRepository)
+        refunds.findByTenantIdAndRefundNo(T, 'RF-AMT-4') >> Optional.of(r)
+        def payments = Mock(PaymentRepository)
+        payments.findById(11L) >> Optional.of(p)
+        def ledger = Mock(PaymentLedgerRepository)
+        def service = refundService(refunds, payments, ledger, new OutboxAppender(null, null), Mock(OrderRepository), inlineTx())
+
+        when: '回调报文省略了 amountCents'
+        def settled = service.settleByCallback(T, new RefundCallbackResult(
+                eventId: 'EVT-AMT-4', refundNo: 'RF-AMT-4', status: 'SUCCEEDED'))
+
+        then:
+        !settled
+        1 * ledger.save({ PaymentLedger l -> l.action == PaymentLedger.Action.RECONCILE_MISMATCH && l.amountCents == 0L })
+        0 * refunds.markSucceeded(_, _, _, _)
+    }
+
+    // ---------- 7. closeByOrder 台账只在条件更新生效时写入 ----------
+
+    def 'closeByOrder：条件更新没抢到（支付已成功）时不写 CLOSED 台账'() {
+        given:
+        def payments = Mock(PaymentRepository)
+        def ledger = Mock(PaymentLedgerRepository)
+        def p = new Payment(id: 20L, tenantId: T, payNo: 'PAY-CLS-1', orderId: 70L, orderNo: 'SO-CLS-1',
+                status: Payment.Status.PENDING, channel: 'MOCK', payAmountCents: 1000L, currency: 'CNY',
+                channelTradeNo: 'MOCK-T-CLS')
+        payments.findByTenantIdAndOrderIdOrderByIdDesc(T, 70L) >> [p]
+        payments.markTerminal(T, 20L, Payment.Status.CLOSED, 'CLOSED', 'USER_CANCEL', _) >> 0
+        def resolver = new com.acme.shop.payment.PaymentChannelResolver(payments, ledger, new ChannelRouter([], ['MOCK']), '15m')
+
+        when:
+        def n = resolver.closeByOrder(T, 70L, 'USER_CANCEL')
+
+        then:
+        n == 0
+        0 * ledger.save(_)
+    }
+
+    def 'closeByOrder：条件更新成功才写 CLOSED 台账并计数'() {
+        given:
+        def payments = Mock(PaymentRepository)
+        def ledger = Mock(PaymentLedgerRepository)
+        def p = new Payment(id: 21L, tenantId: T, payNo: 'PAY-CLS-2', orderId: 71L, orderNo: 'SO-CLS-2',
+                status: Payment.Status.PENDING, channel: 'MOCK', payAmountCents: 1000L, currency: 'CNY',
+                channelTradeNo: 'MOCK-T-CLS2')
+        payments.findByTenantIdAndOrderIdOrderByIdDesc(T, 71L) >> [p]
+        payments.markTerminal(T, 21L, Payment.Status.CLOSED, 'CLOSED', 'USER_CANCEL', _) >> 1
+        def resolver = new com.acme.shop.payment.PaymentChannelResolver(payments, ledger, new ChannelRouter([], ['MOCK']), '15m')
+
+        when:
+        def n = resolver.closeByOrder(T, 71L, 'USER_CANCEL')
+
+        then:
+        n == 1
+        1 * ledger.save({ PaymentLedger l -> l.action == PaymentLedger.Action.CLOSED && l.channelTradeNo == 'MOCK-T-CLS2' })
+    }
+
+    // ---------- 8. charge 落库失败时回收渠道孤儿交易并释放占位 ----------
+
+    def 'charge 台账落库失败：finalize 随事务回滚、关闭渠道交易并释放占位'() {
+        given:
+        def p = new Payment(id: 30L, tenantId: T, payNo: 'PAY-CHG-1', orderId: 80L, orderNo: 'SO-CHG-1',
+                customerId: 'c1', channel: 'MOCK', status: Payment.Status.PENDING,
+                payAmountCents: 1000L, currency: 'CNY')
+        def payments = Mock(PaymentRepository)
+        payments.findByTenantIdAndPayNo(T, 'PAY-CHG-1') >> Optional.of(p)
+        payments.claimCharge(T, 30L, _, _) >> 1
+        payments.finalizeChannelTradeNo(T, 30L, _, 'MOCK-T-CHG', _) >> 1
+        def ledger = Mock(PaymentLedgerRepository)
+        ledger.save(_) >> { throw new IllegalStateException('ledger boom') }
+        def ch = Mock(com.acme.shop.payment.channel.PaymentChannel)
+        ch.name() >> 'MOCK'
+        ch.create(_) >> new com.acme.shop.payment.channel.ChargeResult(channelTradeNo: 'MOCK-T-CHG',
+                credential: 'mock://pay/x', credentialType: 'URL', rawResponse: '{}')
+        def service = new com.acme.shop.payment.PaymentService(payments, ledger,
+                Mock(com.acme.shop.payment.repo.CallbackReceiptRepository), Mock(OrderRepository), Mock(CartRepository),
+                new ChannelRouter([ch], ['MOCK']), new OutboxAppender(null, null), null, new TenantContext(), inlineTx(), 2000)
+
+        when:
+        service.charge(T, 'PAY-CHG-1')
+
+        then:
+        thrown(IllegalStateException)
+        1 * ch.close('PAY-CHG-1')
+        1 * payments.releaseChargeClaim(T, 30L, _, _)
     }
 }

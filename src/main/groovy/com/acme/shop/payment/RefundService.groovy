@@ -300,15 +300,17 @@ class RefundService {
             log.error('refund callback: payment missing refundNo={} paymentId={}', refund.refundNo, refund.paymentId)
             return false
         }
-        // 金额校验：与支付回调 verifyAmount 对称，以本地退款单应付为准。
+        // 金额校验：与支付回调 verifyAmount 对称，以本地退款单应付为准；
+        // 回调缺失金额同样视为不符，否则可被省略金额绕过核对。
         // 不符时拒绝入账，写 RECONCILE_MISMATCH 台账留证并告警人工介入；
         // 不抛异常，避免回调收据回滚导致渠道无限重投。
-        if (cb.amountCents != null && cb.amountCents.longValue() != refund.amountCents) {
+        long callbackAmount = cb.amountCents != null ? cb.amountCents.longValue() : -1L
+        if (callbackAmount != refund.amountCents) {
             log.error('REFUND AMOUNT MISMATCH refundNo={} local={} channel={}',
                     refund.refundNo, refund.amountCents, cb.amountCents)
             ledger.save(new PaymentLedger(tenantId, paid.id, paid.payNo, paid.orderNo,
-                    PaymentLedger.Action.RECONCILE_MISMATCH, cb.amountCents.longValue(), refund.currency,
-                    refund.channel, cb.channelRefundNo, 'REFUND_CALLBACK',
+                    PaymentLedger.Action.RECONCILE_MISMATCH, cb.amountCents != null ? cb.amountCents.longValue() : 0L,
+                    refund.currency, refund.channel, cb.channelRefundNo, 'REFUND_CALLBACK',
                     "refund amount mismatch: local=${refund.amountCents} channel=${cb.amountCents}"))
             return false
         }

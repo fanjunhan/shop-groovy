@@ -86,11 +86,15 @@ class PaymentChannelResolver {
         int n = 0
         for (def p : payments.findByTenantIdAndOrderIdOrderByIdDesc(tenantId, orderId)) {
             if (p.status == Payment.Status.PENDING) {
-                n += payments.markTerminal(tenantId, p.id, Payment.Status.CLOSED, 'CLOSED',
+                int closed = payments.markTerminal(tenantId, p.id, Payment.Status.CLOSED, 'CLOSED',
                         reason ?: 'ORDER_CANCELLED', java.time.Instant.now())
-                ledger.save(new PaymentLedger(tenantId, p.id, p.payNo, p.orderNo,
-                        PaymentLedger.Action.CLOSED, 0L, p.currency, p.channel, p.channelTradeNo,
-                        'ORDER_CANCEL', reason))
+                n += closed
+                // 只有条件更新真正生效才写 CLOSED 台账，避免并发支付成功时留下与 PAID 矛盾的记录
+                if (closed == 1) {
+                    ledger.save(new PaymentLedger(tenantId, p.id, p.payNo, p.orderNo,
+                            PaymentLedger.Action.CLOSED, 0L, p.currency, p.channel, p.channelTradeNo,
+                            'ORDER_CANCEL', reason))
+                }
             }
         }
         if (n > 0) log.info('closed {} pending payments orderId={} reason={}', n, orderId, reason)

@@ -272,7 +272,7 @@ class OrderReconciliationJobSpec extends Specification {
         }
     }
 
-    def '用户取消：PAID → CANCELLED，释放库存并发出 order.cancelled'() {
+    def '用户取消：PENDING_STOCK → CANCELLED，释放库存并发出 order.cancelled'() {
         given:
         def before = available()
         def resp = inTenant(T1) { newOrder('c-cancel', 'idem-cancel-1') }

@@ -264,6 +264,28 @@ class OrderFlowSpec extends Specification {
         thrown(com.acme.shop.error.ApiException.Conflict)
     }
 
+    def '已支付订单不允许取消：已收款订单必须走退款，取消不退款也不释放已扣库存'() {
+        given:
+        def resp = inTenant('t1') {
+            def p = catalog.listActive().first()
+            cart.addItem('t1', 'u-paid-cancel', p.sku, 1)
+            orders.create('t1', 'u-paid-cancel', 'idem-paid-cancel')
+        }
+        def mock = ctx.getBean(com.acme.shop.payment.channel.MockChannel)
+        inTenant('t1') { payments.charge('t1', resp.payNo) }
+        mock.markPaidExternally(resp.payNo, resp.totalCents)
+        inTenant('t1') { payments.backfill('t1', resp.payNo) }
+
+        when:
+        inTenant('t1') { orders.cancel('t1', resp.orderNo, 'USER_CANCEL') }
+
+        then:
+        def e = thrown(com.acme.shop.error.ApiException.Conflict)
+        e.code == 'ORDER_STATE_INVALID'
+        orderOf('t1', resp.orderNo).status == Order.Status.PAID
+        inTenant('t1') { payments.require('t1', resp.payNo).status == com.acme.shop.payment.Payment.Status.PAID }
+    }
+
     def '幂等：同 key 重复提交只回放到同一订单'() {
         when:
         inTenant('t1') {

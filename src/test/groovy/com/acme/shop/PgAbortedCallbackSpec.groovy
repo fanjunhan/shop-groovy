@@ -108,9 +108,9 @@ class PgAbortedCallbackSpec extends Specification {
         ch.name() >> 'MOCK'
         ch.verifyRefundCallback(_, _) >> new RefundCallbackResult(
                 eventId: 'EVT-R1', refundNo: REFUND_NO, payNo: PAY_NO,
-                channelRefundNo: 'MOCK-R1', status: 'SUCCEEDED')
+                channelRefundNo: 'MOCK-R1', status: 'SUCCEEDED', amountCents: 500L)
         def refunds = Mock(RefundRepository)
-        refunds.findByRefundNo(REFUND_NO) >> Optional.of(new Refund(tenantId: T, refundNo: REFUND_NO))
+        refunds.findByRefundNo(REFUND_NO) >> Optional.of(new Refund(tenantId: T, refundNo: REFUND_NO, amountCents: 500L))
         def refundService = new RefundService(null, null, null, null, null, null, null, null, null, null, 2000) {
             @Override
             boolean settleByCallback(String tenantId, RefundCallbackResult cb) {
